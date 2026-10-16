@@ -27,6 +27,8 @@
   "poolQuotaHeaders": false,
   "streamFailover": { "hops": 1, "retries": 0, "retryDelaySeconds": 5 },
   "modelFallback": {},
+  "holdSeconds": 0,
+  "holdKeepalive": false,
   "distributeSessions": false,
   "compactBeforeSwitch": false,
   "persistSessionAffinity": false,
