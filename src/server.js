@@ -575,6 +575,47 @@ const POOLED_WINDOWS = /** @type {const} */ (['5h', '7d', '7d_oi']);
 const GRACE_HEADER_PREFIX = 'anthropic-ratelimit-unified-grace-';
 
 /**
+ * Off unless `exhaustionQuotaHeaders: true` — see exhaustionQuotaHeaders.
+ *
+ * @param {unknown} config
+ * @returns {boolean}
+ */
+export function shouldStateExhaustion(config) {
+  return /** @type {{ exhaustionQuotaHeaders?: unknown } | null | undefined} */ (config)?.exhaustionQuotaHeaders === true;
+}
+
+// The 429 the proxy answers when no account can serve a request carried only a
+// `retry-after`. Claude Code reads a quota refusal off the unified headers of
+// Anthropic's own 429, not off the status: without them it reports "Server is
+// temporarily limiting requests (not your usage limit)", where it would
+// otherwise say "You've hit your session limit · resets …" and offer to
+// continue on its own at that time. These are the headers of that refusal, for the window the wait
+// belongs to: the weekly one when the wait is longer than a 5-hour window can
+// be, the 5-hour one otherwise. The proxy does not know which window of which
+// account will clear first, only how long until one does, so this is the
+// shape of the answer rather than a report of a particular account.
+const FIVE_HOUR_WINDOW_SECONDS = 5 * 3600;
+
+/**
+ * @param {number} retryAfter  seconds, as computed for the `retry-after` beside it
+ * @param {number} [now]
+ * @returns {Record<string, string>}
+ */
+export function exhaustionQuotaHeaders(retryAfter, now = Date.now(),
+  reset = String(Math.floor(now / 1000) + retryAfter),
+  claim = retryAfter > FIVE_HOUR_WINDOW_SECONDS ? 'seven_day' : 'five_hour') {
+  const window = claim === 'seven_day' ? '7d' : '5h';
+  return {
+    'anthropic-ratelimit-unified-status': 'rejected',
+    'anthropic-ratelimit-unified-reset': reset,
+    'anthropic-ratelimit-unified-representative-claim': claim,
+    [`anthropic-ratelimit-unified-${window}-status`]: 'rejected',
+    [`anthropic-ratelimit-unified-${window}-reset`]: reset,
+    [`anthropic-ratelimit-unified-${window}-utilization`]: '1.0',
+  };
+}
+
+/**
  * @param {Record<string, string>} headers  the client-bound copy, rewritten in place
  * @param {Record<string, { utilization: number, resetAt: number }>} pool
  */
@@ -2902,7 +2943,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, holdKeepalive: /** @type {{ holdKeepalive?: unknown } | null | undefined} */ (config)?.holdKeepalive === true, keepalive: /** @type {{ res: import('node:http').ServerResponse, close: () => void }|null} */ (null), pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), streamFailover: resolveStreamFailover(config), modelFallback: { rules: resolveModelFallback(config), state: modelFallbackStateFor(accountManager) }, cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
+      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, holdKeepalive: /** @type {{ holdKeepalive?: unknown } | null | undefined} */ (config)?.holdKeepalive === true, keepalive: /** @type {{ res: import('node:http').ServerResponse, close: () => void }|null} */ (null), pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), stateExhaustion: shouldStateExhaustion(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), streamFailover: resolveStreamFailover(config), modelFallback: { rules: resolveModelFallback(config), state: modelFallbackStateFor(accountManager) }, cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -5577,10 +5618,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       forgetRecoverableFailures(ctx);
       return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
+    // Stated only for an Anthropic request with an account that is waiting on a
+    // window. Every eligible account disabled, needing a re-login or behind an
+    // unreachable routing proxy is not a quota refusal, and nothing resets at
+    // the time the headers would name.
+    const now = Date.now();
+    const limitHeaders = (ctx.provider || DEFAULT_PROVIDER) === DEFAULT_PROVIDER
+      ? exhaustedLimitHeaders(wait.resetAt, wait.window, now) : {};
+    const reset = limitHeaders['anthropic-ratelimit-unified-reset'];
     res.writeHead(429, {
       'Content-Type': 'application/json',
       'retry-after': String(retryAfter),
-      ...((ctx.provider || DEFAULT_PROVIDER) === DEFAULT_PROVIDER ? exhaustedLimitHeaders(wait.resetAt, wait.window) : {}),
+      ...limitHeaders,
+      ...(ctx.stateExhaustion === true && reset
+        ? exhaustionQuotaHeaders(retryAfter, now, reset, limitHeaders['anthropic-ratelimit-unified-representative-claim']) : {}),
     });
     res.end(JSON.stringify({
       type: 'error',

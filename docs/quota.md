@@ -574,3 +574,5 @@ With `holdKeepalive`, a **streaming** request that enters the hold is answered a
 - any other outcome — the hold's budget running out, an upstream error — arrives as one `event: error` carrying the error object the client would otherwise have received with an HTTP status (a `rate_limit_error` for an exhausted fleet).
 
 Off by default, because it changes what the client receives: an HTTP `429` becomes an error inside a `200` stream. Non-streaming requests are held silently as before.
+
+When a known usage window blocks the pool, the 429 identifies that window and its reset time. With `exhaustionQuotaHeaders: true`, the proxy adds the corresponding per-window status, reset and utilization. These headers apply only to Anthropic requests with an identified future reset. See [configuration](configuration.md).
