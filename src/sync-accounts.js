@@ -1,4 +1,4 @@
-import { importCredentials } from './oauth.js';
+import { credentialFile, importAccountCredentials } from './resolve-accounts.js';
 import { sameIdentity } from './identity.js';
 import { safeLine } from './safe-text.js';
 import { removedAccountIds, addedAccountIds, configIndexFor } from './account-pairing.js';
@@ -25,6 +25,7 @@ function mirrorCredentialSource(cfgAcct, diskAcct) {
 // the same shape a hand edit produces.
 /** @param {Record<string, any>} cfgAcct @param {Record<string, any>} diskAcct */
 function mirrorRowOntoEntry(cfgAcct, diskAcct) {
+  if (diskAcct.manageRefresh === false) cfgAcct.manageRefresh = false; else delete cfgAcct.manageRefresh;
   if (diskAcct.fallbackTier != null) cfgAcct.fallbackTier = diskAcct.fallbackTier; else delete cfgAcct.fallbackTier;
   if (diskAcct.upstream) cfgAcct.upstream = diskAcct.upstream; else delete cfgAcct.upstream;
   if (diskAcct.modelMap) cfgAcct.modelMap = diskAcct.modelMap; else delete cfgAcct.modelMap;
@@ -228,6 +229,10 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // reload as it was at startup; the warning was makeAccount's to give.
     mgr.allowExtraUsage = accountAllowsExtraUsage(diskAcct);
     mgr.preferExtraUsage = mgr.allowExtraUsage && diskAcct.preferExtraUsage === true;
+    // Handing a token back to its owning client applies now: a refresh token
+    // still held would be spent by the next expiry.
+    mgr.manageRefresh = diskAcct.manageRefresh !== false;
+    if (!mgr.manageRefresh) { mgr.refreshToken = null; mgr.refreshTokenExpiresAt = null; }
     // Same for a per-account routing proxy: it is read per request off this
     // object (server.js forwardRequest, ensureTokenFresh, the prober), so a
     // disk edit or a `teamclaude routing` change takes effect on the very next
@@ -280,13 +285,17 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // Existing account — resolve fresh credentials from disk
     /** @type {{ accessToken?: string, refreshToken?: string, expiresAt?: number, refreshTokenExpiresAt?: number, apiKey?: string }|null} */
     let freshCred = null;
-    if (diskAcct.type === 'oauth' && diskAcct.importFrom) {
+    const from = credentialFile(diskAcct);
+    if (from) {
       try {
-        const creds = await importCredentials(diskAcct.importFrom);
+        // With the reader for the account's provider: the Claude reader finds
+        // no token in a Codex auth.json, so a Codex login read from a file
+        // never picked up a token its own CLI had renewed.
+        const creds = await importAccountCredentials(diskAcct, from);
         // The refresh token's own expiry rides with the token it describes, here
         // and below: a newer sign-in on disk brings its date (or none), and a
         // staler copy never gets as far as updateAccountTokens.
-        freshCred = { accessToken: creds.accessToken, refreshToken: creds.refreshToken, expiresAt: creds.expiresAt, refreshTokenExpiresAt: creds.refreshTokenExpiresAt };
+        freshCred = { accessToken: creds.accessToken, refreshToken: creds.refreshToken, expiresAt: creds.expiresAt, refreshTokenExpiresAt: Reflect.get(creds, 'refreshTokenExpiresAt') };
       } catch (/** @type {any} */ err) {
         console.error(`[TeamClaude] Re-import failed for "${safeLine(diskAcct.name, 64)}": ${err.message}`);
       }
@@ -304,7 +313,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       const wantLongLived = isLongLived(diskAcct);
       const modeChanged = mgr.longLived !== wantLongLived;
       const changed = modeChanged || mgr.credential !== freshCred.accessToken ||
-        (mgr.refreshToken || null) !== (wantLongLived ? null : freshCred.refreshToken || null);
+        (mgr.refreshToken || null) !== (wantLongLived || !mgr.manageRefresh ? null : freshCred.refreshToken || null);
       // Don't overwrite in-memory credentials with staler ones from disk
       // (e.g. after a TUI import updated the AM before saveConfig wrote to disk)
       const diskIsStaler = !modeChanged && freshCred.expiresAt && mgr.expiresAt &&

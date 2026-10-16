@@ -951,7 +951,11 @@ function makeAccount(acct, index, listener = null) {
     // gate that asks "can this account be refreshed" answers no.
     longLived: isLongLived(acct),
     credential: acct.accessToken || acct.apiKey,
-    refreshToken: isLongLived(acct) ? null : acct.refreshToken || null,
+    // `manageRefresh: false` hands the token's lifecycle to the client that owns
+    // its file: the proxy holds no refresh token for it, so nothing here rotates
+    // the family under that client (see docs/accounts.md).
+    manageRefresh: acct.manageRefresh !== false,
+    refreshToken: isLongLived(acct) || acct.manageRefresh === false ? null : (acct.refreshToken || null),
     expiresAt: acct.expiresAt || null,
     // When the refresh token itself lapses (epoch ms), where the provider or
     // the imported credential file said, or 30 days from a Claude sign-in
@@ -8504,7 +8508,7 @@ export class AccountManager {
 
     // A long-lived account holds no refresh token, whatever arrives with the
     // access token, and so no date for one either.
-    if (account.longLived) { refreshToken = undefined; account.refreshTokenExpiresAt = null; }
+    if (account.longLived || account.manageRefresh === false) { refreshToken = undefined; account.refreshTokenExpiresAt = null; }
     else account.refreshTokenExpiresAt = expiryAfterReplacement(account, { refreshToken, refreshTokenExpiresAt });
     if (accessToken) account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
