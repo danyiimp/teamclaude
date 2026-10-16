@@ -5,6 +5,7 @@ import { removedAccountIds, addedAccountIds, configIndexFor } from './account-pa
 import { ensureAccountIds } from './account-id.js';
 import { accountSwitchThreshold, accountAllowsExtraUsage, accountRouting, accountFallbackTier, accountEndsAt, isLongLived } from './account-manager.js';
 import { localListener } from './upstream-proxy.js';
+import { accountProviderBound } from './provider.js';
 import { accountCredit } from './api-credit.js';
 
 // A long-lived login sets `longLived` and drops `importFrom` on disk; a config
@@ -25,6 +26,7 @@ function mirrorCredentialSource(cfgAcct, diskAcct) {
 // the same shape a hand edit produces.
 /** @param {Record<string, any>} cfgAcct @param {Record<string, any>} diskAcct */
 function mirrorRowOntoEntry(cfgAcct, diskAcct) {
+  if (typeof diskAcct.providerBound === 'boolean') cfgAcct.providerBound = diskAcct.providerBound; else delete cfgAcct.providerBound;
   if (diskAcct.strictModel === true) cfgAcct.strictModel = true; else delete cfgAcct.strictModel;
   if (diskAcct.deviceId) cfgAcct.deviceId = diskAcct.deviceId; else delete cfgAcct.deviceId;
   if (diskAcct.manageRefresh === false) cfgAcct.manageRefresh = false; else delete cfgAcct.manageRefresh;
@@ -200,6 +202,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // the default tier instead of leaving it at the priority it last held (#640).
     mgr.priority = diskAcct.priority || 0;
     mgr.fallbackTier = accountFallbackTier(diskAcct);
+    mgr.providerBound = accountProviderBound(diskAcct);
     // A list position edited on disk applies on reload for the same reason a
     // priority edit does, and `null` rather than `??` so deleting the field
     // puts the account back among the unplaced instead of leaving it stuck at
