@@ -5,6 +5,7 @@ import { removedAccountIds, addedAccountIds, configIndexFor } from './account-pa
 import { ensureAccountIds } from './account-id.js';
 import { accountSwitchThreshold, accountAllowsExtraUsage, accountRouting, accountEndsAt, isLongLived, accountFallbackTier } from './account-manager.js';
 import { localListener } from './upstream-proxy.js';
+import { accountProviderBound } from './provider.js';
 import { accountCredit } from './api-credit.js';
 
 // A long-lived login sets `longLived` and drops `importFrom` on disk; a config
@@ -125,6 +126,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // the default tier instead of leaving it at the priority it last held (#640).
     mgr.priority = diskAcct.priority || 0;
     mgr.fallbackTier = accountFallbackTier(diskAcct);
+    mgr.providerBound = accountProviderBound(diskAcct);
     // A list position edited on disk applies on reload for the same reason a
     // priority edit does, and `null` rather than `??` so deleting the field
     // puts the account back among the unplaced instead of leaving it stuck at
@@ -223,6 +225,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       if (diskAcct.credit != null) cfgAcct.credit = diskAcct.credit; else delete cfgAcct.credit;
       if (diskAcct.priority != null) cfgAcct.priority = diskAcct.priority; else delete cfgAcct.priority;
       if (diskAcct.fallbackTier != null) cfgAcct.fallbackTier = diskAcct.fallbackTier; else delete cfgAcct.fallbackTier;
+      if (typeof diskAcct.providerBound === 'boolean') cfgAcct.providerBound = diskAcct.providerBound; else delete cfgAcct.providerBound;
       // The TUI's reorder writes this key onto the entry, so after one
       // arrangement every entry carries a value for a hand edit to lose to.
       if (Number.isFinite(diskAcct.displayOrder)) cfgAcct.displayOrder = diskAcct.displayOrder; else delete cfgAcct.displayOrder;

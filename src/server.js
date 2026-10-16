@@ -4496,11 +4496,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // A pin bypasses selection entirely, so the provider partition has to be
   // enforced here too — otherwise TC_ACCT aimed at a Claude subscription would
   // serve a Codex request from it, sending an OpenAI-shaped body to
-  // api.anthropic.com with a Claude token. Subscriptions only: an API-key
-  // account is metered capacity with no tie to a caller, so a pin to one stands.
-  const pinnedWrongProvider = pinned
-    && isSubscriptionAccount(pinned)
-    && providerOf(pinned) !== (ctx.provider || DEFAULT_PROVIDER);
+  // api.anthropic.com with a Claude token. Subscriptions and provider-bound
+  // API keys only: an unbound API-key account is metered capacity with no tie
+  // to a caller, so a pin to one stands.
+  const requestProvider = ctx.provider || DEFAULT_PROVIDER;
+  const pinnedWrongProvider = pinned && !canServeProvider(pinned, requestProvider);
   // The hop's destination was picked by pickAlternate against this request's
   // own exclusions, and is taken as-is: re-selecting here would walk the fleet
   // cursor onto it, which is exactly the move a detour must not make (#286).
@@ -4517,7 +4517,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     ctx.rolledOff ??= new Set();
     for (const i of selection.rolledOff) ctx.rolledOff.add(i);
   }
-  if (pinnedWrongProvider && !res.headersSent && !clientGone(res)) {
+  // Selection already leaves other providers' accounts out; this is the
+  // guarantee behind it, so a bound account is refused at the last step even if
+  // a pin, a hop or a future selection path ever hands one over.
+  const wrongProvider = pinnedWrongProvider ? pinned
+    : account && !canServeProvider(account, requestProvider) ? account : null;
+  if (wrongProvider && !res.headersSent && !clientGone(res)) {
     // Named plainly: a pin that cannot serve is a configuration mistake, and the
     // exhausted-account response would send the operator looking at quota.
     ctx.status = 400;
@@ -4527,7 +4532,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       type: 'error',
       error: {
         type: 'invalid_request_error',
-        message: `Pinned account "${pinned.name}" is a ${providerOf(pinned)} subscription and cannot serve a ${ctx.provider} request.`,
+        message: wrongProvider === pinned && isSubscriptionAccount(pinned)
+          ? `Pinned account "${pinned.name}" is a ${providerOf(pinned)} subscription and cannot serve a ${ctx.provider} request.`
+          : `Account "${wrongProvider.name}" is bound to ${providerOf(wrongProvider)} and cannot serve a ${requestProvider} request.`,
       },
     }));
     return;
@@ -4586,30 +4593,31 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // request — so fall through to the retry-after/hold path below rather than
     // failing fast on the strength of one bad credential. Reporting 502 there
     // would turn a recoverable exhaustion into a hard error, and silently skip
-    // the holdSeconds wait an unattended run depends on. Counted by account
-    // (recordRefusal).
-    const refused = ctx.refusedAccounts;
-    const allRefused = refused?.size > 0 && (ctx.pinnedIndex != null
-      ? refused.has(accountManager.accounts[ctx.pinnedIndex])
-      : counted.size > 0 && [...counted].every(a => refused.has(a)));
-    if (allRefused) {
-      const rejected = ctx.credentialRejected;
-      const names = [...rejected].map(n => `"${n}"`).join(', ');
-      // By account too: an entitlement denial and a plain refusal on two
-      // accounts of one name are not "every account returned entitlement denial".
-      const denied = ctx.entitlementDeniedAccounts;
-      const allEntitlementDenied = denied?.size === refused.size
-        && [...refused].every(a => denied.has(a));
+    // the holdSeconds wait an unattended run depends on.
+    const refused = ctx.refusedAccounts ?? new Set();
+    const heldTiers = accountManager._excludeClosedTiers(null, requestProvider, ctx.model);
+    const preferred = [...counted].filter(a => ctx.pinnedIndex != null || !heldTiers?.has(a.index));
+    const countTransient = ctx.pinnedIndex == null && heldTiers != null && !(ctx.holdBudgetMs > 0);
+    if (preferred.length && preferred.every(a => refused.has(a) || (countTransient && ctx.transientFailed?.has(a)))) {
+      const failedNames = preferred.map(a => a.name);
+      const names = failedNames.map(n => '"' + n + '"').join(', ');
+      const allRefused = preferred.every(a => refused.has(a));
+      const allEntitlementDenied = preferred.every(a => ctx.entitlementDeniedAccounts?.has(a));
+      const tierNote = heldTiers ? ' Lower fallback tiers remain closed because this is not quota exhaustion.' : '';
       let message;
       if (allEntitlementDenied && ctx.pinnedIndex != null) {
         message = `No account served this request. The pinned account ${names} returned OAuth entitlement denial (${OAUTH_ENTITLEMENT_ERROR_CODE}). An explicit pin targets that account exactly; choose a different eligible account or change its organization's OAuth policy.`;
+      } else if (allEntitlementDenied && heldTiers) {
+        message = `No preferred account served this request. OAuth entitlement denial (${OAUTH_ENTITLEMENT_ERROR_CODE}): ${names}.${tierNote}`;
       } else if (allEntitlementDenied) {
         message = `No account served this request. Every account this request could use returned OAuth entitlement denial (${OAUTH_ENTITLEMENT_ERROR_CODE}): ${names}. TeamClaude temporarily removed them from automatic rotation; retry after the cooldown or pin a different eligible account.`;
+      } else if (allRefused) {
+        message = refusalMessage(new Set(preferred), ctx.rejectedStatus, ctx.verificationHold) + tierNote;
       } else {
-        message = refusalMessage(refused, ctx.rejectedStatus, ctx.verificationHold);
+        message = `No preferred account served this request: ${names}.${tierNote}`;
       }
       ctx.status = 502;
-      ctx.account = `(${[...rejected].join(', ')} refused)`;
+      ctx.account = `(${failedNames.join(', ')} ${allRefused ? 'refused' : 'failed'})`;
       if (!res.headersSent) {
         res.writeHead(502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
@@ -5866,6 +5874,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // a healthy account from rotation until a credential change). Instead skip
     // it for the rest of THIS request only and fail over to another account.
     if (retryCount < maxRetries && !res.headersSent) {
+      (ctx.transientFailed ??= new Set()).add(account);
       ctx.tried.add(account.index);
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
