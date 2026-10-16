@@ -37,6 +37,7 @@
   "advisorEligibility": "strict",
   "quotaProbeSeconds": 0,
   "quotaBarStretch": true,
+  "quotaProbeOnlyWhenStale": false,
   "autoUpdate": true,
   "pnpmMinimumReleaseAge": "inherit",
   "runStatusLine": false,
