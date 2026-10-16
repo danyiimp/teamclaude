@@ -725,6 +725,8 @@ async function serverCommand() {
     // Resolved off this object per request (server.js compactAskFor), so the
     // assignment is the whole application, and removing the key turns it off.
     config.compactBeforeSwitch = diskConfig.compactBeforeSwitch;
+    // Sampled per request like the header flags below (shouldStateExhaustion).
+    config.exhaustionQuotaHeaders = diskConfig.exhaustionQuotaHeaders === true;
     // Sampled off this object when each request is dispatched (server.js
     // shouldStripOverageHeaders / shouldSynthesizeQuotaHeaders), so the reload
     // applies to subsequent requests.

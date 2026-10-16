@@ -25,6 +25,7 @@
   "poolQuotaHeaders": false,
   "holdSeconds": 0,
   "holdKeepalive": false,
+  "exhaustionQuotaHeaders": false,
   "distributeSessions": false,
   "compactBeforeSwitch": false,
   "persistSessionAffinity": false,
