@@ -25,6 +25,7 @@ function mirrorCredentialSource(cfgAcct, diskAcct) {
 // the same shape a hand edit produces.
 /** @param {Record<string, any>} cfgAcct @param {Record<string, any>} diskAcct */
 function mirrorRowOntoEntry(cfgAcct, diskAcct) {
+  if (diskAcct.deviceId) cfgAcct.deviceId = diskAcct.deviceId; else delete cfgAcct.deviceId;
   if (diskAcct.manageRefresh === false) cfgAcct.manageRefresh = false; else delete cfgAcct.manageRefresh;
   if (diskAcct.fallbackTier != null) cfgAcct.fallbackTier = diskAcct.fallbackTier; else delete cfgAcct.fallbackTier;
   if (diskAcct.upstream) cfgAcct.upstream = diskAcct.upstream; else delete cfgAcct.upstream;
@@ -276,6 +277,8 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // Read per request like the two above (server.js rewriteRequestBody), and
     // missing from this sync until #374: an edit waited for a restart.
     mgr.stripRequestFields = diskAcct.stripRequestFields || null;
+    // Read per request too (server.js rewriteRequestBody).
+    mgr.deviceId = diskAcct.deviceId || null;
     mgr.messageThreads = diskAcct.messageThreads === true;
     if (cfgAcct) mirrorRowOntoEntry(cfgAcct, diskAcct);
     // Pick up enable/disable toggles; re-enabling clears a stuck error state.
