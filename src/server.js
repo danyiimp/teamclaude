@@ -5406,7 +5406,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // serve it, once it can serve at all, so the answer and its wait count it
     // like any other (cordonKeeps).
     const kept = ctx.pinKey ? accountManager.cordonKeeps(ctx.pinKey, ctx.model) : null;
+    // A fallback tier that is still closed is not something this request is
+    // waiting on: its accounts are healthy, and counting them would read as an
+    // immediate retry while the accounts that can serve are the paused ones.
+    const closedTiers = accountManager._excludeClosedTiers(null, ctx.provider || DEFAULT_PROVIDER, ctx.model);
     const candidates = candidateAccounts(accountManager, ctx.model, ctx.provider)
+      .filter((/** @type {Record<string, any>} */ a) => !closedTiers?.has(a.index))
       .map((/** @type {Record<string, any>} */ a) => (kept?.has(a.index) ? { ...a, cordoned: false } : a));
     const wait = retryWait(accountManager, candidates, ctx.model, ctx.advisorModel);
     const retryAfter = wait.seconds;
