@@ -6,7 +6,7 @@ import { readdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureCerts, createConnectHandler, mitmHosts } from './mitm.js';
 import { isBillingError } from './billing-error.js';
-import { patchAccountUuid } from './account-uuid-rewrite.js';
+import { patchAccountUuid, patchDeviceId } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
@@ -7354,6 +7354,9 @@ export function rewriteRequestBody(body, account, url, contentType) {
     // Align the body's account_uuid (in metadata.user_id) with the account whose
     // token we're injecting (same-length patch; no-op if absent).
     if (account.accountUuid) sendBody = patchAccountUuid(sendBody, account.accountUuid);
+    // Same for device_id, only where the operator gave the account one
+    // (`accounts[].deviceId`); otherwise the client's own stays.
+    if (account.deviceId) sendBody = patchDeviceId(sendBody, account.deviceId);
     // A tool the upstream does not support (Bedrock and Claude Code's advisor,
     // `advisor_20260301`) fails every request it is declared on. Opt-in:
     // `stripRequestFields: ["tools.advisor"]` drops it with its tool_choice and
