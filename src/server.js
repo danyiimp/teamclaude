@@ -5758,6 +5758,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     delete headers['authorization'];
     headers['x-api-key'] = localEndpoint.key;
   }
+  // A gateway that routes to exact models honours this header by refusing a
+  // model it cannot serve instead of quietly substituting another.
+  if (account.strictModel) headers['x-strict-model'] = 'true';
   // What this attempt presents, so a 401 can tell whether it is about the
   // token the account holds now or one it has already replaced.
   const sentCredential = account.credential;

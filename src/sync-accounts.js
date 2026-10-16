@@ -25,6 +25,7 @@ function mirrorCredentialSource(cfgAcct, diskAcct) {
 // the same shape a hand edit produces.
 /** @param {Record<string, any>} cfgAcct @param {Record<string, any>} diskAcct */
 function mirrorRowOntoEntry(cfgAcct, diskAcct) {
+  if (diskAcct.strictModel === true) cfgAcct.strictModel = true; else delete cfgAcct.strictModel;
   if (diskAcct.deviceId) cfgAcct.deviceId = diskAcct.deviceId; else delete cfgAcct.deviceId;
   if (diskAcct.manageRefresh === false) cfgAcct.manageRefresh = false; else delete cfgAcct.manageRefresh;
   if (diskAcct.fallbackTier != null) cfgAcct.fallbackTier = diskAcct.fallbackTier; else delete cfgAcct.fallbackTier;
@@ -273,6 +274,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     if (mgr.upstream !== (diskAcct.upstream || null)
       || mgr.messageThreads !== (diskAcct.messageThreads === true)) mgr.threadRefusalReported = false;
     mgr.upstream = diskAcct.upstream || null;
+    mgr.strictModel = diskAcct.strictModel === true;
     mgr.modelMap = diskAcct.modelMap || null;
     // Read per request like the two above (server.js rewriteRequestBody), and
     // missing from this sync until #374: an edit waited for a restart.
