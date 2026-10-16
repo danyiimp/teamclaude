@@ -55,6 +55,17 @@ It is likewise the only source for Claude's [banked usage-limit resets](accounts
 
 For Anthropic accounts the probe also reads the OAuth profile (`/api/oauth/profile`, also zero-spend): on every cycle while the account has no plan or tier on record, then on the first cycle at least an hour after the last successful read; a failed or timed-out read is tried again on the next cycle. An on-demand probe (TUI `p`, `POST /teamclaude/probe`, the MCP `probe_quota` tool) reads it at once whatever the hour says, and a profile read that fails while the usage read succeeds shows in the account's probe status as `profile: <reason>`. A profile that stops showing the account's Max or Pro plan is reported in status; see [When a plan lapses](accounts.md#when-a-plan-lapses).
 
+### Probing only when the numbers can have moved
+
+Anthropic rate-limits `/api/oauth/usage` per access token: a handful of calls in a short time and it answers 429, and asking again while limited keeps it limited. With many accounts and a short interval the timed probe reaches that limit itself. `quotaProbeOnlyWhenStale: true` makes the timed probe read an Anthropic account only when its numbers can have changed without the proxy seeing them:
+
+- a bucket is unknown (no session or weekly reading yet), or
+- a known window reset (session, weekly, Sonnet or Fable weekly) has passed since the numbers were last learned, from a probe or from response headers.
+
+It also leaves alone an account whose response headers are under 15 minutes old (it is serving traffic, so the proxy is already current), and any account whose last probe got a 429 within the hour. A manual refresh — `p` in the TUI, the dashboard button, `POST /teamclaude/probe`, the MCP tool — ignores the schedule, which is how a reset made outside the proxy is picked up, but still waits out the 429 backoff. An account with `maxSpend` keeps the full schedule, since its spend figure only comes from the probe.
+
+The trade-off: with the switch on, spend from outside the proxy on an idle account, a newly banked reset and a changed spend figure on an account without `maxSpend` are seen at the next window reset or manual refresh, not within one interval. Codex and backend accounts are not affected. Off by default.
+
 ### Revalidating a spent family bucket
 
 Those `7d_oi` headers ride on **Fable responses only** — no other model's response carries them. That makes a spent Fable (or Sonnet) reading self-sealing: once it reads at or above the switch threshold, rotation stops sending that family to the account, which is also the only thing that could have refreshed the reading ([#167](https://github.com/KarpelesLab/teamclaude/issues/167)).

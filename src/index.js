@@ -838,6 +838,8 @@ async function serverCommand() {
       else { sx.disable(); await sx.setMode(diskSxMode); }
     }
     if (prober) {
+      config.quotaProbeOnlyWhenStale = diskConfig.quotaProbeOnlyWhenStale === true;
+      prober.onlyWhenStale = config.quotaProbeOnlyWhenStale;
       const ms = (diskConfig.quotaProbeSeconds || 0) * 1000;
       if (ms !== prober.intervalMs) {
         config.quotaProbeSeconds = diskConfig.quotaProbeSeconds || 0;
@@ -1266,6 +1268,7 @@ async function serverCommand() {
   // Start the opt-in quota probe (no-op when quotaProbeSeconds is 0).
   prober = new Prober(accountManager, {
     intervalMs: (config.quotaProbeSeconds || 0) * 1000,
+    onlyWhenStale: config.quotaProbeOnlyWhenStale === true,
     profileFn: fetchProfile,
     config,
   });
