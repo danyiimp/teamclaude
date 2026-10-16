@@ -32,6 +32,7 @@
   },
   "advisorEligibility": "strict",
   "quotaProbeSeconds": 0,
+  "quotaProbeOnlyWhenStale": false,
   "autoUpdate": true,
   "autoRedeemResets": false,
   "autoRedeemMinDaysToReset": 0,
