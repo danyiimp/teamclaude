@@ -174,7 +174,7 @@ export function isSyncable(a) {
   // never replaced by a refreshing login stored by another install. The mark
   // is read as everywhere else (isLongLived): on an entry that names an
   // `importFrom` file it means nothing, and that account refreshes and syncs.
-  if (!a || a.type !== 'oauth' || a.upstream || isLongLived(a)) return false;
+  if (!a || a.type !== 'oauth' || a.upstream || isLongLived(a) || a.manageRefresh === false) return false;
   return providerOf(a) === 'codex' ? !!a.accountId : !!a.accountUuid;
 }
 
