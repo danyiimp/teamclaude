@@ -63,6 +63,8 @@ Reacting the wrong way to either one makes things worse, so they are handled sep
 
 Rotating on a rate-limit 429 would just move the burst to the next account and throw away the first account's prompt cache.
 
+Which kind a 429 was is decided from its headers, and the log line names the decision, not the evidence. To see the evidence, set `TEAMCLAUDE_DIAG_429=1`: every upstream 429 then also logs one `429 diagnostic` line with the response's headers and body, the request's shape and how the account was reached, and the state of every account at that moment, with e-mail addresses and credentials masked (see [Environment variables](configuration.md#environment-variables)).
+
 ## Billing refusals
 
 An HTTP `400` with Anthropic's `invalid_request_error` message beginning
