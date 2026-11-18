@@ -1,4 +1,4 @@
-import { credentialFile, importAccountCredentials } from './resolve-accounts.js';
+import { credentialFile, importAccountCredentials, resolveAccounts } from './resolve-accounts.js';
 import { sameIdentity } from './identity.js';
 import { safeLine } from './safe-text.js';
 import { removedAccountIds, addedAccountIds, configIndexFor } from './account-pairing.js';
@@ -75,6 +75,8 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     const cfgAcct = claimConfig(diskAcct);
 
     if (mgrIdx < 0) {
+      const [resolved] = await resolveAccounts({ accounts: [diskAcct] });
+      if (!resolved) continue;
       // No manager account — which is NOT the same as "not yet known".
       // resolveAccounts drops every entry without a usable credential (an oauth
       // entry with no token, or an importFrom whose file has gone away — what
@@ -99,7 +101,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       } else {
         mirrorCredentialSource(cfgAcct, diskAcct);
       }
-      accountManager.addAccount(diskAcct);
+      accountManager.addAccount({ ...resolved, id: diskAcct.id });
       claimed.add(accountManager.accounts.length - 1);
       added++;
       console.log(cfgAcct

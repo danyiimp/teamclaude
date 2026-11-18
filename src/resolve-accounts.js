@@ -23,8 +23,13 @@ export function credentialFile(acct) {
  * @param {string} from
  * @returns {Promise<Record<string, any>>}
  */
-export function importAccountCredentials(acct, from) {
-  return providerOf(acct) === 'codex' ? importCodexCredentials(from) : importCredentials(from);
+export async function importAccountCredentials(acct, from) {
+  const credentials = await (providerOf(acct) === 'codex' ? importCodexCredentials(from) : importCredentials(from));
+  if (acct.manageRefresh === false) {
+    delete credentials.refreshToken;
+    delete credentials.refreshTokenExpiresAt;
+  }
+  return credentials;
 }
 
 /**
@@ -62,13 +67,19 @@ export async function resolveAccounts(config) {
           /** @type {any} */
           const row = { ...acct, ...creds };
           setRefreshTokenExpiry(row, /** @type {Record<string, any>} */ (creds).refreshTokenExpiresAt);
+          if (acct.manageRefresh === false) delete row.refreshToken;
           accounts.push(row);
           console.log(`Imported "${acct.name}" from ${from}`);
         } catch (/** @type {any} */ err) {
           console.error(`Failed to import "${acct.name}": ${err.message}`);
         }
       } else if (acct.accessToken) {
-        accounts.push(acct);
+        const row = { ...acct };
+        if (row.manageRefresh === false) {
+          delete row.refreshToken;
+          delete row.refreshTokenExpiresAt;
+        }
+        accounts.push(row);
       } else {
         console.error(`No token for "${acct.name}", skipping`);
       }
