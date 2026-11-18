@@ -263,6 +263,7 @@ const PROVIDERS = [
       }
       return null;
     },
+  },
   {
     // DeepSeek: the Anthropic-compatible endpoint lives under /anthropic on the
     // same origin as the account API, so the balance path is resolved against

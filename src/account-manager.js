@@ -5402,7 +5402,10 @@ export class AccountManager {
     const excluded = this._excludeOtherProviders(null, provider);
     const inRoute = a => !route.accounts.length
       || route.accounts.includes(a.name) || route.accounts.includes(String(a.index));
+    const positions = new Map(route.accounts.map((name, index) => [name, index]));
+    const position = a => Math.min(positions.get(a.name) ?? Infinity, positions.get(String(a.index)) ?? Infinity);
     return this.accounts.filter(a => inRoute(a) && !excluded?.has(a.index))
+      .sort((a, b) => positions.size ? position(a) - position(b) : 0)
       .map(a => ({ name: a.name, eligible: this._isAvailable(a, sample) }));
   }
 
