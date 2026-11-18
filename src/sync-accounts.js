@@ -76,7 +76,6 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
 
     if (mgrIdx < 0) {
       const [resolved] = await resolveAccounts({ accounts: [diskAcct] });
-      if (!resolved) continue;
       // No manager account — which is NOT the same as "not yet known".
       // resolveAccounts drops every entry without a usable credential (an oauth
       // entry with no token, or an importFrom whose file has gone away — what
@@ -101,7 +100,8 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       } else {
         mirrorCredentialSource(cfgAcct, diskAcct);
       }
-      accountManager.addAccount({ ...resolved, id: diskAcct.id });
+      const account = resolved ?? { ...diskAcct, accessToken: null, refreshToken: null, apiKey: null };
+      accountManager.addAccount({ ...account, id: diskAcct.id });
       claimed.add(accountManager.accounts.length - 1);
       added++;
       console.log(cfgAcct

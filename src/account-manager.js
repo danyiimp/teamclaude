@@ -3939,6 +3939,7 @@ export class AccountManager {
     if (account.disabled) return 'disabled';
     if (account.blockedAt != null) return 'blocked';
     if (account.onboarding) return 'warming';
+    if (!account.credential) return 'credentials-expired';
 
     // An operator budget cap. Checked here, above every transient state, because
     // it is a decision rather than an estimate — and unlike the switch threshold
