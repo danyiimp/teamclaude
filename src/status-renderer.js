@@ -170,6 +170,8 @@ function usageDimensionTitle(name) {
 // leave no way to tell whether the refusal was upstream's or the proxy's own
 // threshold policy (#166); this says which.
 export const UNAVAILABLE_TEXT = {
+  warming: 'onboarding: excluded from normal rotation',
+  blocked: 'blocked by operator',
   disabled: 'disabled by operator',
   throttled: 'upstream 429 hold',
   exhausted: 'marked exhausted',

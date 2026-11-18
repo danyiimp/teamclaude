@@ -111,6 +111,9 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     }
 
     const mgr = accountManager.accounts[mgrIdx];
+    mgr.onboarding = diskAcct.onboarding ?? null;
+    mgr.blockedAt = Number.isFinite(diskAcct.blockedAt) ? diskAcct.blockedAt : null;
+    mgr.blockedReason = diskAcct.blockedReason ?? null;
 
     // Backfill org identity and pick up renames/priority onto the running
     // account (e.g. after disk-side org disambiguation or a `priority` change).
@@ -232,6 +235,9 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       // arrangement every entry carries a value for a hand edit to lose to.
       if (Number.isFinite(diskAcct.displayOrder)) cfgAcct.displayOrder = diskAcct.displayOrder; else delete cfgAcct.displayOrder;
       if (diskAcct.disabled) cfgAcct.disabled = true; else delete cfgAcct.disabled;
+      if (diskAcct.onboarding) cfgAcct.onboarding = diskAcct.onboarding; else delete cfgAcct.onboarding;
+      if (Number.isFinite(diskAcct.blockedAt)) cfgAcct.blockedAt = diskAcct.blockedAt; else delete cfgAcct.blockedAt;
+      if (diskAcct.blockedReason) cfgAcct.blockedReason = diskAcct.blockedReason; else delete cfgAcct.blockedReason;
       if (diskAcct.cordoned) cfgAcct.cordoned = true; else delete cfgAcct.cordoned;
       // As written, not as parsed: the entry keeps the operator's own text.
       if (diskAcct.endsAt != null) cfgAcct.endsAt = diskAcct.endsAt; else delete cfgAcct.endsAt;

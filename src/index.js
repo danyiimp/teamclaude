@@ -40,6 +40,7 @@ import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
 import { Warmer, warmApplicable } from './warmer.js';
+import { AccountOnboarding, createOnboarding, onboardingCommand } from './account-onboarding.js';
 import { formatWarmupScheduleConfirmation, resolveWarmupConfig } from './warmup-schedule.js';
 import { TUI, ACCOUNT_SORTS } from './tui.js';
 import { SessionTitles } from './session-titles.js';
@@ -281,6 +282,10 @@ switch (command) {
     break;
   case 'probe':
     await probeCommand();
+    process.exit(0);
+    break;
+  case 'onboarding':
+    await onboardingCommand(args.slice(1), notifyRunningServer);
     process.exit(0);
     break;
   case 'warmup':
@@ -592,6 +597,7 @@ async function serverCommand() {
   let creditMonitor = null;
   // Opt-in keep-warm scheduler (interval or persisted reset-target schedule).
   let warmer = null;
+  let onboarding = null;
   const serverStartedAt = Date.now();
   // Read once here, not per request: `teamclaude update` swaps package.json on
   // disk while this process keeps running the old code, and status must report
@@ -1160,6 +1166,8 @@ async function serverCommand() {
     apiKey: config.proxy?.apiKey,
   });
   warmer.start();
+  onboarding = new AccountOnboarding(accountManager, { reload: reloadAccounts });
+  onboarding.start();
 
   // The first credential-sync pass, and the daily one after it. Not awaited:
   // the store is reached over the network and the proxy serves meanwhile.
@@ -1189,6 +1197,7 @@ async function serverCommand() {
     prober?.stop();
     creditMonitor?.stop();
     warmer?.stop();
+    onboarding?.stop();
     credentialSync.stop();
     eventLoopMonitor.stop();
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
@@ -3534,6 +3543,11 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
     // Deduplicate by account+org identity (same email in a different org is a
     // distinct account), then by name — but only where the name is not standing in
     // for a different account+org, which is exactly the multi-org case below.
+    if (args.includes('--onboarding')) {
+      const path = argValue('--from');
+      const profile = path?.split('/').at(-1)?.replace(/\.json$/, '');
+      account.onboarding = createOnboarding({ profile, sourceFile: new URL('./account-manager.js', import.meta.url).pathname });
+    }
     const idx = findUpsertTarget(config.accounts, account);
 
     if (idx >= 0) {

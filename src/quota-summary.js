@@ -160,7 +160,7 @@ export function buildQuotaSummary(accounts, now = Date.now()) {
     .map(account => ({
       name: account.name,
       type: account.type,
-      disabled: !!account.disabled,
+      disabled: !!account.disabled || account.blockedAt != null || !!account.onboarding,
       status: account.status,
       tier: quotaTier(account),
       // Whether the plan meters a 5-hour window: false when a reading said it

@@ -158,12 +158,6 @@ function resetTimestamp(value) {
 // `default` — the same value the single-number form has always used.
 export const DEFAULT_SWITCH_THRESHOLD = 0.98;
 
-// Why an account cannot serve that lasts until a window resets or the operator
-// acts: a lower fallback tier made only of these is spent, and the next tier
-// opens. Everything else unavailableReason names (a rate-limit pause, a refused
-// credential, an unreachable routing proxy, an error state) is a passing
-// failure, and so is an account a request has merely tried.
-const TIER_SPENT_REASONS = new Set(['disabled', 'spend-capped', 'capped', 'exhausted', 'quota', 'upstream-rejected']);
 
 /**
  * `accounts[].fallbackTier`: a whole number of 1 or more, else 0.
@@ -628,6 +622,9 @@ function makeAccount(acct, index, listener = null) {
     // placed, which lists after every account that has been.
     displayOrder: Number.isFinite(acct.displayOrder) ? acct.displayOrder : null,
     disabled: acct.disabled || false,
+    onboarding: acct.onboarding ?? null,
+    blockedAt: Number.isFinite(acct.blockedAt) ? acct.blockedAt : null,
+    blockedReason: acct.blockedReason ?? null,
     // Taken out of service gracefully (accounts[].cordoned): no new
     // conversation is placed here, while a conversation already on it keeps
     // being served there (see unavailableReason and _keepOnCordoned).
@@ -1924,7 +1921,7 @@ export class AccountManager {
     // upstream round trip, by which time another request has selected.
     this._selectionDecision = decision;
     try {
-      const excluded = this._excludeClosedTiers(this._excludeOtherProviders(exclude, provider), provider, model);
+      const excluded = this._excludeClosedTiers(this._excludeOtherProviders(exclude, provider), provider, model, advisorModel);
       // Settled once, here, rather than in the walks: session distribution and
       // the untagged spread select on the advisor model as well, so a check
       // inside _select alone would miss exactly the configurations that spread.
@@ -2237,7 +2234,7 @@ export class AccountManager {
    * provider partition, the expiry band. Returns the account or null.
    */
   pickAlternate(exclude, model = null, advisorModel = null, provider = DEFAULT_PROVIDER) {
-    const excluded = this._withoutAdvisorCapped(this._excludeClosedTiers(this._excludeOtherProviders(exclude, provider), provider, model), model, advisorModel);
+    const excluded = this._withoutAdvisorCapped(this._excludeClosedTiers(this._excludeOtherProviders(exclude, provider), provider, model, advisorModel), model, advisorModel);
     // The fallback as a last resort, through the same pure picker the
     // selection walk uses: a 429/5xx hop off a probed, spent account would
     // otherwise end the request in a 429 while an account that can still serve
@@ -2324,17 +2321,35 @@ export class AccountManager {
    * @param {string} provider
    * @returns {T|Set<number>}
    */
-  _excludeClosedTiers(exclude, provider, model = null) {
-    if (!this.accounts.some(a => a.fallbackTier > 0)) return exclude;
-    const open = Math.min(...this.accounts
-      .filter(a => canServeProvider(a, provider) && (!model || this._routeAllows(a, model))
-        && !TIER_SPENT_REASONS.has(this.unavailableReason(a, model) ?? ''))
-      .map(a => a.fallbackTier));
-    const closed = this.accounts.filter(a => a.fallbackTier > open);
-    if (closed.length === 0) return exclude;
+  _excludeClosedTiers(exclude, provider, model = null, advisorModel = null) {
+    const tiers = new Map();
+    for (const account of this.accounts) {
+      const tier = account.fallbackTier;
+      if (tier > 0 && canServeProvider(account, provider) && !tiers.has(tier)) {
+        tiers.set(tier, this._fallbackTierOpen(tier, provider, model, advisorModel));
+      }
+    }
+    if ([...tiers.values()].every(Boolean)) return exclude;
     const combined = new Set(exclude || []);
-    for (const account of closed) combined.add(account.index);
+    for (const account of this.accounts) {
+      if (tiers.get(account.fallbackTier) === false) combined.add(account.index);
+    }
     return combined;
+  }
+
+  _fallbackTierOpen(tier, provider = DEFAULT_PROVIDER, model = null, advisorModel = null) {
+    return this.accounts.filter(account => account.fallbackTier < tier
+      && canServeProvider(account, provider)
+      && (!model || this._routeAllows(account, model))
+      && (!advisorModel || this._routeAllows(account, advisorModel)))
+      .every(account => account.disabled || this._durablyExhausted(account, model, advisorModel));
+  }
+
+  _durablyExhausted(account, model = null, advisorModel = null) {
+    if (this.capExceeded(account, model) || account.status === 'exhausted') return true;
+    if (this._isNearQuota(account, model) || account.quota.unifiedStatus === 'rejected') return true;
+    return !!advisorModel && (this._familyCapExceeded(account, advisorModel)
+      || this._modelWeeklyExhausted(account, advisorModel));
   }
 
   /**
@@ -3487,7 +3502,7 @@ export class AccountManager {
   }
 
   _isProbeable(account) {
-    if (!account) return false;
+    if (!account || account.onboarding || account.blockedAt != null) return false;
     // Never probe an account the operator has taken out of rotation or one
     // whose token is broken — those are hard states, not stale guesses. Nor
     // one that is cordoned: a probe is a new request placed on it.
@@ -3922,6 +3937,8 @@ export class AccountManager {
 
     // Manually disabled accounts are skipped entirely until re-enabled.
     if (account.disabled) return 'disabled';
+    if (account.blockedAt != null) return 'blocked';
+    if (account.onboarding) return 'warming';
 
     // An operator budget cap. Checked here, above every transient state, because
     // it is a decision rather than an estimate — and unlike the switch threshold
@@ -6931,6 +6948,8 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account || !reading || reading.error) return;
     account.quota.backend = reading;
+    if (Number.isFinite(reading.unified5h)) account.quota.unified5h = reading.unified5h;
+    if (Number.isFinite(reading.unified7d)) account.quota.unified7d = reading.unified7d;
   }
 
   /**
@@ -7638,7 +7657,7 @@ export class AccountManager {
         // load mode's placement input, reported in every mode so an operator
         // can see the skew before switching to it.
         recentRequests: this.sessionTracker.recentRequestsFor(a.index),
-        fallbackTier: a.fallbackTier,
+        configuredFallbackTier: a.fallbackTier,
         // The attached TUI spreads these fields onto its own account objects
         // and sorts its rows by this one, so without it `teamclaude attach`
         // draws array order beside a server TUI drawing the arrangement.
@@ -7664,12 +7683,15 @@ export class AccountManager {
         // its quota and billing for it. The one state `unavailable` alone
         // cannot tell apart from an account that is simply out.
         onExtraUsage: this.onExtraUsage(a.index),
-        subscriptionFallbackTier: this.fallbackTier(a),
+        fallbackTier: this.fallbackTier(a),
         // The account's own egress proxy, password masked (describeRouting):
         // the status payload crosses process boundaries to the attach TUI and
         // `status --json`, and a credential has no business in either.
         routing: describeRouting(a.routing),
-        status: a.status,
+        status: a.blockedAt != null ? 'blocked' : a.onboarding ? 'warming' : a.status,
+        blockedAt: a.blockedAt,
+        blockedReason: a.blockedReason,
+        onboarding: a.onboarding,
         // What put it in 'error' and what brings it back; null in every other state.
         errorReason: a.status === 'error' && a.errorReason ? { ...a.errorReason } : null,
         // The last refresh that worked, in this process (null until one has):

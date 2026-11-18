@@ -270,7 +270,7 @@ export class Warmer {
   _isWarmCandidate(account) {
     if (!warmApplicable(account) || !account.credential) return false;
     if (account.disabled || account.cordoned) return false;
-    if (account.status === 'error' || account.status === 'exhausted' || account.status === 'throttled') return false;
+    if (account.onboarding || account.blockedAt != null || account.status === 'error' || account.status === 'exhausted' || account.status === 'throttled') return false;
     return true;
   }
 

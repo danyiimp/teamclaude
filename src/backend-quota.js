@@ -250,6 +250,20 @@ const KIMI = {
 /** @type {BackendQuotaProvider[]} */
 const PROVIDERS = [
   {
+    host: 'subtoapi.devwora.com',
+    path: '/v1/pool-status',
+    parse(body) {
+      if (body?.pool) {
+        const five = Number(body.pool.pool_5h_used_pct);
+        const seven = Number(body.pool.pool_7d_used_pct);
+        const available = Number(body.pool.accounts_available) > 0;
+        return { label: 'Pool', text: available ? `${body.pool.accounts_available}/${body.pool.accounts_total} accounts` : 'unavailable',
+          utilization: Number.isFinite(seven) ? seven / 100 : null, unified5h: Number.isFinite(five) ? five / 100 : null,
+          unified7d: Number.isFinite(seven) ? seven / 100 : null, available };
+      }
+      return null;
+    },
+  {
     // DeepSeek: the Anthropic-compatible endpoint lives under /anthropic on the
     // same origin as the account API, so the balance path is resolved against
     // the configured upstream rather than hardcoded — a regional or proxied

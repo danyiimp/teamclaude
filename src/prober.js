@@ -318,7 +318,16 @@ export class Prober {
     const finishedAt = Date.now();
     const failure = reading && 'error' in reading ? reading.error : null;
     const failed = !reading || !!failure;
-    if (!failed) this.am.applyBackendQuota(account.index, reading);
+    if (!failed) {
+      this.am.applyBackendQuota(account.index, reading);
+      if (reading.available === false) {
+        account._backendUnavailable = true;
+        account.status = 'exhausted';
+      } else if (account._backendUnavailable && reading.available === true) {
+        account._backendUnavailable = false;
+        account.status = 'active';
+      }
+    }
     this._recordAccount(account, {
       status: failed ? 'error' : 'ok',
       error: failed ? (failure || 'no reading') : null,

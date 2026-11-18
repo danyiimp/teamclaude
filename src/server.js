@@ -4642,6 +4642,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // API keys only: an unbound API-key account is metered capacity with no tie
   // to a caller, so a pin to one stands.
   const requestProvider = ctx.provider || DEFAULT_PROVIDER;
+  if (pinned?.onboarding || pinned?.blockedAt != null) {
+    ctx.status = 423;
+    ctx.account = pinned.name;
+    res.writeHead(423, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ type: 'error', error: { type: 'account_unavailable', message: 'The pinned account is blocked or still in onboarding.' } }));
+    return;
+  }
   const pinnedWrongProvider = pinned && !canServeProvider(pinned, requestProvider);
   // The hop's destination was picked by pickAlternate against this request's
   // own exclusions, and is taken as-is: re-selecting here would walk the fleet
