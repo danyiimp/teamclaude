@@ -365,7 +365,7 @@ test('a Claude request that brings a Codex roll leaves the Codex cursor to the C
     oauth('claude-a1', { accountUuid: 'u1' }),
     oauth('codex-c1', { provider: 'codex', accountId: 'i1' }),
     oauth('codex-c3', { provider: 'codex', accountId: 'i3' }),
-    { name: 'codex-key', type: 'apikey', apiKey: 'k', provider: 'codex' },
+    { name: 'codex-key', type: 'apikey', apiKey: 'k', provider: 'codex', providerBound: false },
   ], 0.98, { expiryRouting: { enabled: true }, routes: [{ name: 'opus', match: ['claude-opus*'], accounts: ['claude-a1', 'codex-key'] }] });
   const by = Object.fromEntries(am.accounts.map(a => [a.name, a]));
   const set = (name, used, days) => Object.assign(by[name].quota, { unified7d: used, unified7dReset: now + days * 24 * hour, unified5h: 0.1, unified5hReset: now + hour });

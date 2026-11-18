@@ -607,12 +607,13 @@ export function unavailableLine(account, paint) {
   // An account serving as the extra-usage fallback reads as out of quota like
   // any other, yet is taking traffic and billing for it. Say so on the line
   // that would otherwise tell the operator it is idle.
+  const tier = account.subscriptionFallbackTier ?? account.fallbackTier;
   if (account.onExtraUsage) {
     // With `preferExtraUsage` the account is past its threshold by the
     // operator's own choice, so while it can still serve that way the line
     // says what it is doing and not that it is blocked. Without the key the
     // line is the one it always was.
-    if (account.preferExtraUsage === true && account.subscriptionFallbackTier) {
+    if (account.preferExtraUsage === true && tier) {
       return `${paint.dim('Usage'.padEnd(8))} ${paint.red('serving on extra usage (paid overage), billing')}`;
     }
     return `${paint.dim('Blocked'.padEnd(8))} ${paint.yellow(text)} ${paint.red('\u2014 serving on extra usage (paid overage), billing')}`;
@@ -622,8 +623,8 @@ export function unavailableLine(account, paint) {
   // Paid credits are not: the tier is 'paid' whenever nothing says overage is
   // off, which includes an account whose usage was never probed, so the line
   // claims credits only when the spend reading says overage is on upstream.
-  const capacity = account.subscriptionFallbackTier === 'free' ? 'included quota available past switch threshold'
-    : account.subscriptionFallbackTier === 'paid' && account.quota?.spend?.enabled === true ? 'subscription usage credits available'
+  const capacity = tier === 'free' ? 'included quota available past switch threshold'
+    : tier === 'paid' && account.quota?.spend?.enabled === true ? 'subscription usage credits available'
     : null;
   if (capacity) {
     const policy = account.preferExtraUsage === true ? 'extra-usage preference enabled' : 'fallback after normal rotation';
