@@ -4695,6 +4695,7 @@ export class AccountManager {
     if (account.blockedAt != null) return 'blocked';
     if (account.onboarding) return 'warming';
     if (!account.credential && !account.localAI) return 'credentials-expired';
+    if (account.type === 'oauth' && !account.upstream && !account.refreshToken && isTokenExpired(account.expiresAt)) return 'credentials-expired';
 
     // An operator budget cap. Checked here, above every transient state, because
     // it is a decision rather than an estimate — and unlike the switch threshold
