@@ -1,11 +1,12 @@
 {
   "proxy": {
     "port": 3456,
+    "maxBodyBytes": 67108864,
     "apiKey": "tc-change-me-to-a-secret",
     "clientKeys": [
       { "name": "laptop", "key": "tc-laptop-own-secret" },
       { "name": "build-box", "key": "tc-build-box-own-secret" },
-      { "name": "sandboxed-agent", "key": "tc-sandboxed-agent-own-secret", "scope": "inference" }
+      { "name": "sandboxed-agent", "key": "tc-sandboxed-agent-own-secret", "scope": "inference", "weeklyUsd": 200 }
     ],
     "usageDimensions": [
       { "name": "project", "header": "x-teamclaude-project" },
@@ -16,7 +17,8 @@
     "drainTimeoutSeconds": 0,
     "cliproxyApi": "off",
     "controlPlane": "client",
-    "usageHistory": false
+    "usageHistory": false,
+    "usageHistorySessions": false
   },
   "upstream": "https://api.anthropic.com",
   "switchThreshold": 0.98,
@@ -26,6 +28,8 @@
   "holdSeconds": 0,
   "holdKeepalive": false,
   "exhaustionQuotaHeaders": false,
+  "streamFailover": { "hops": 1, "retries": 0, "retryDelaySeconds": 5 },
+  "modelFallback": {},
   "distributeSessions": false,
   "compactBeforeSwitch": false,
   "persistSessionAffinity": false,
@@ -36,6 +40,7 @@
   "advisorEligibility": "strict",
   "quotaProbeSeconds": 0,
   "quotaProbeOnlyWhenStale": false,
+  "quotaBarStretch": true,
   "autoUpdate": true,
   "autoRedeemResets": false,
   "autoRedeemMinDaysToReset": 0,
@@ -47,6 +52,12 @@
     "preempt": true,
     "reclaimHours": 0,
     "reclaimAcrossOrganizations": false
+  },
+  "sessionAdvice": {
+    "enabled": false,
+    "maxContextTokens": 150000,
+    "cooldownMinutes": 60,
+    "ask": false
   },
   "accounts": [
     {
@@ -130,5 +141,16 @@
     "checkUrl": "https://api.ipify.org",
     "ttlSeconds": 30,
     "holdSeconds": 120
+  },
+  "localAI": {
+    "enabled": false,
+    "version": "latest",
+    "models": {
+      "qwen": "Qwen/Qwen3-8B-GGUF:Q4_K_M",
+      "flux": { "source": "black-forest-labs/FLUX.1-schnell", "options": { "kind": "image" } }
+    },
+    "imageModel": "flux",
+    "idleShutdownMinutes": 30,
+    "autoStart": true
   }
 }

@@ -92,7 +92,11 @@ export class Prober {
     this.onlyWhenStale = onlyWhenStale;
     this.log = log;
     this.timer = null;
-    this._running = false;
+    // The cycle in flight (including the forced one queued behind it), or null.
+    /** @type {Promise<void>|null} */
+    this._run = null;
+    // A forced probe asked for while a cycle ran: one forced cycle follows it.
+    this._forceQueued = false;
     this.lastRunStartedAt = null;
     this.lastRunFinishedAt = null;
     this.nextRunAt = this.intervalMs > 0 ? Date.now() + this.intervalMs : null;
@@ -130,23 +134,46 @@ export class Prober {
   }
 
   /**
-   * Probe every OAuth account once. Overlapping cycles are skipped. `manual`
-   * marks an operator's one-shot refresh: it skips the stale-only schedule
-   * (that is how a reset made outside the proxy is picked up) but not the 429
-   * backoff.
+   * Probe every OAuth account once. Overlapping cycles are skipped.
+   *
+   * `forceProfile` (an on-demand probe: TUI `p`, the web probe button, MCP)
+   * also re-reads each Anthropic account's OAuth profile whatever the hourly
+   * recheck says. One that arrives while a cycle is running is not dropped: a
+   * single forced cycle runs after it, and the caller waits for that one, so
+   * "refresh complete" means the profile was read.
+   * @param {{ manual?: boolean, forceProfile?: boolean }} [opts]
    */
-  async probeAll({ manual = false } = {}) {
-    if (this._running) return;
-    this._running = true;
-    this.lastRunStartedAt = Date.now();
-    this.nextRunAt = this.intervalMs > 0 ? this.lastRunStartedAt + this.intervalMs : null;
+  probeAll({ manual = false, forceProfile = manual } = {}) {
+    if (this._run) {
+      if (!forceProfile) return Promise.resolve();
+      this._forceQueued = true;
+      return this._run;
+    }
+    const run = this._cycles(forceProfile).finally(() => { this._run = null; });
+    this._run = run;
+    return run;
+  }
+
+  /** @param {boolean} forceProfile */
+  async _cycles(forceProfile) {
+    await this._cycle(forceProfile);
+    while (this._forceQueued) {
+      this._forceQueued = false;
+      await this._cycle(true);
+    }
+  }
+
+  /** @param {boolean} forceProfile */
+  async _cycle(forceProfile) {
+    const cycleStartedAt = Date.now();
+    this.lastRunStartedAt = cycleStartedAt;
+    this.nextRunAt = this.intervalMs > 0 ? cycleStartedAt + this.intervalMs : null;
     try {
       const accounts = this.am.accounts.filter(account =>
-        this._probeable(account) && this._due(account, manual) && (this._isProbeTarget(account) || this._isCodexProbeTarget(account) || this._isBackendTarget(account)));
-      await Promise.all(accounts.map(account => this.probeAccount(account)));
+        this._probeable(account) && this._due(account, forceProfile) && (this._isProbeTarget(account) || this._isCodexProbeTarget(account) || this._isBackendTarget(account)));
+      await Promise.all(accounts.map(account => this.probeAccount(account, { forceProfile, cycleStartedAt })));
     } finally {
       this.lastRunFinishedAt = Date.now();
-      this._running = false;
     }
   }
 
@@ -186,11 +213,13 @@ export class Prober {
   // `probeDisabledAccounts` lifts the first skip, and only that one: the
   // operator asked for a disabled account's quota to stay current while it is
   // out of rotation, and accepts the refresh that comes with it. A dead token
-  // stays skipped either way.
+  // stays skipped either way. So does an access token upstream rejected with
+  // nothing to refresh it: new tokens put the account back to 'active'.
   _probeable(account) {
     if (!account?.credential) return false;
     if (account.disabled && this.config?.probeDisabledAccounts !== true) return false;
     if (account._deadRefreshToken && account._deadRefreshToken === account.refreshToken) return false;
+    if (account.status === 'error' && account.errorReason?.code === 'credential_rejected') return false;
     return true;
   }
 
@@ -218,8 +247,23 @@ export class Prober {
       .some(reset => reset && reset <= now && reset > learnedAt);
   }
 
-  async probeAccount(account) {
+  // A 401 on a token with no refresh token behind it: the same verdict a
+  // request routed to it would reach, without waiting for one. An account that
+  // holds a refresh token is left to the refresh.
+  /** @param {Record<string, any>} account @param {any} reading */
+  _checkRejected(account, reading) {
+    if (reading?.status !== 401 || account.refreshToken) return false;
+    this.am.markCredentialRejected(account.index, 'upstream rejected its token (401) and it has no refresh token');
+    return true;
+  }
+
+  /**
+   * @param {Record<string, any>} account
+   * @param {{ forceProfile?: boolean, cycleStartedAt?: number }} [opts]
+   */
+  async probeAccount(account, { forceProfile = false, cycleStartedAt = Date.now() } = {}) {
     const startedAt = Date.now();
+    const profileOpts = { force: forceProfile, cycleStartedAt };
     this._recordAccount(account, { status: 'running', startedAt });
     // A third-party backend has no Anthropic usage to read; it publishes its own
     // figure, or none. Same schedule, same status row, different source.
@@ -239,8 +283,9 @@ export class Prober {
 
       if (!usage || usage.error) {
         rememberResetReading(account, 'claude', usage ?? { error: 'probe timed out' });
-        // A refused usage read can be the lapsed plan itself; the profile says.
-        if (usage) await this._readProfile(account);
+        // A refused usage read can be the lapsed plan itself, or a dead token
+        // the usage endpoint answers 429 instead of 401; the profile says.
+        if (usage && !this._checkRejected(account, usage)) await this._readProfile(account, profileOpts);
         const finishedAt = Date.now();
         this._recordAccount(account, {
           status: usage?.error ? 'error' : 'timeout',
@@ -254,11 +299,11 @@ export class Prober {
       }
 
       this.am.applyUsageData(account.index, usage);
-      await this._readProfile(account);
+      const profileError = await this._readProfile(account, profileOpts);
       const finishedAt = Date.now();
       this._recordAccount(account, {
         status: 'ok',
-        error: null,
+        error: profileError ? `profile: ${profileError}` : null,
         httpStatus: null,
         startedAt,
         finishedAt,
@@ -277,16 +322,41 @@ export class Prober {
     }
   }
 
-  /** @param {Record<string, any>} account */
-  async _readProfile(account) {
-    if (!this.profileFn) return;
+  /**
+   * Read the account's OAuth profile when it is due, or when `force` says so.
+   * Returns the read's error, or null when it succeeded or was not due.
+   *
+   * The read is stamped with the cycle's start, not with when it finished, so
+   * the time the usage read took does not push the hourly recheck a whole
+   * probe interval late. Only a successful read is stamped: a failed or
+   * timed-out one is tried again on the next cycle.
+   * @param {Record<string, any>} account
+   * @param {{ force?: boolean, cycleStartedAt?: number }} [opts]
+   * @returns {Promise<string|null>}
+   */
+  async _readProfile(account, { force = false, cycleStartedAt = Date.now() } = {}) {
+    if (!this.profileFn) return null;
     const missingTier = !account.rateLimitTier && !account.seatTier
       && account.hasClaudeMax == null && account.hasClaudePro == null;
-    const now = Date.now();
-    if (!missingTier && now - (this.profileReadAt.get(account) ?? -Infinity) < this.profileIntervalMs) return;
-    this.profileReadAt.set(account, now);
-    const profile = await this._withTimeout(this.profileFn(account.credential, account.routing ?? null));
+    if (!force && !missingTier && cycleStartedAt - (this.profileReadAt.get(account) ?? -Infinity) < this.profileIntervalMs) return null;
+    const credential = account.credential;
+    /** @type {any} */
+    let profile;
+    try {
+      profile = await this._withTimeout(this.profileFn(credential, account.routing ?? null));
+    } catch (err) {
+      profile = { error: err?.message || String(err) };
+    }
+    // A refresh or reload replaced the token while the read was out: the
+    // answer is about the old one, and its 401 must not condemn the new one.
+    // Left unstamped, the new token is read on the next cycle.
+    if (account.credential !== credential) return null;
+    if (this._checkRejected(account, profile)) return profile.error || 'HTTP 401';
+    if (!profile) return 'timed out';
+    if (profile.error) return profile.error;
+    this.profileReadAt.set(account, cycleStartedAt);
     this.am.applyProfileData(account.index, profile);
+    return null;
   }
 
   async _probeCodex(account, startedAt) {
@@ -339,7 +409,7 @@ export class Prober {
     return {
       enabled: this.intervalMs > 0,
       intervalSeconds: Math.round(this.intervalMs / 1000),
-      running: this._running,
+      running: this._run !== null,
       lastRunStartedAt: iso(this.lastRunStartedAt),
       lastRunFinishedAt: iso(this.lastRunFinishedAt),
       nextRunAt: iso(this.nextRunAt),
