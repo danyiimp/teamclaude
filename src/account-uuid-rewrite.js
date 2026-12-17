@@ -60,10 +60,20 @@ export class UserIdFieldPatcher {
    *
    * @param {Buffer|Uint8Array} chunk
    */
-  push(chunk) {
+  push(chunk, final = false) {
     if (!this.newValue || this.done) return chunk;
     const out = Buffer.from(chunk);
     for (let i = 0; i < out.length; i++) {
+      if (this.valueRemaining > 0) {
+        const end = i + this.valueRemaining;
+        const invalidEnd = (final || end + 1 < out.length)
+          && (out[end] !== 0x5c || out[end + 1] !== 0x22);
+        if (invalidEnd || out[i] === 0x5c || out[i] === 0x22) {
+          this.done = true;
+          this.changed = false;
+          return chunk;
+        }
+      }
       out[i] = this.#byte(out[i]);
       if (this.done) break; // rest passes through unchanged
     }
@@ -199,9 +209,9 @@ function patchWith(p, buf) {
   if (at === -1) return buf;
   if (at !== null) {
     p.push(ROOT_OPEN);
-    const tail = p.push(buf.subarray(at));
+    const tail = p.push(buf.subarray(at), true);
     return p.changed ? Buffer.concat([buf.subarray(0, at), tail]) : buf;
   }
-  const out = p.push(buf);
+  const out = p.push(buf, true);
   return p.changed ? out : buf;
 }
