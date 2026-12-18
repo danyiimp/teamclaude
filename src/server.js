@@ -18,7 +18,7 @@ import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
-import { upstreamFetch, upstreamPoolStatus, resolveHeadersTimeout } from './upstream-fetch.js';
+import { upstreamFetch, upstreamPoolStatus, resolveHeadersTimeout, canDecodeAcceptEncoding } from './upstream-fetch.js';
 import { accountRefusal, creditsRequiredRefusal, isRefused } from './account-refusal.js';
 import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, providerForPath, providerForHost, interceptHostsFor, providerOf, isSubscriptionAccount, canServeProvider, DEFAULT_PROVIDER, PROVIDERS } from './provider.js';
 import { matchAccounts } from './identity.js';
@@ -62,6 +62,29 @@ export const HOP_BY_HOP_HEADERS = new Set([
 /** @param {string} name */
 export function isProxyForwardedHeader(name) {
   return name.startsWith('x-forwarded-') || name === 'x-real-ip' || name === 'forwarded' || name === 'via';
+}
+
+export function orderedUpstreamHeaders(rawHeaders, headers, url) {
+  const pending = new Map(Object.entries({ ...headers, host: new URL(url).host }));
+  const ordered = [];
+  if (Array.isArray(rawHeaders)) {
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      const name = rawHeaders[i];
+      const key = name.toLowerCase();
+      if (!pending.has(key)) continue;
+      const value = pending.get(key);
+      pending.delete(key);
+      if (Array.isArray(value)) {
+        for (const item of value) ordered.push(name, String(item));
+      } else if (value != null) ordered.push(name, String(value));
+    }
+  }
+  for (const [name, value] of pending) {
+    if (Array.isArray(value)) {
+      for (const item of value) ordered.push(name, String(item));
+    } else if (value != null) ordered.push(name, String(value));
+  }
+  return ordered;
 }
 // Path prefix for the deprecated URL-based account pin (superseded by TC_ACCT).
 const PIN_PREFIX = '/tc-acct/';
@@ -5715,14 +5738,17 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // `Authorization: Bearer <its Anthropic OAuth token>` would otherwise ride
     // along untouched — to whatever host that account's `upstream` names.
     if (lk === 'x-api-key' || lk === 'authorization') continue;
-    // Strip accept-encoding: Node fetch auto-decompresses, which would
-    // mismatch the Content-Encoding header we forward to the client
-    if (lk === 'accept-encoding') continue;
+    // Forward encodings only when the upstream transport can decode them.
+    if (lk === 'accept-encoding' && !canDecodeAcceptEncoding(value)) continue;
     // Headers configured as usage dimensions are addressed to this proxy and
     // carry the operator's own labels (project, branch, team). They are
     // consumed here, so they do not travel upstream.
     if (ctx.stripHeaders?.has(lk)) continue;
     headers[key] = value;
+  }
+
+  if (req.headers.connection === 'keep-alive' || req.headers.connection === 'close') {
+    headers.connection = req.headers.connection;
   }
 
   // Credential presentation is provider-specific: Anthropic OAuth and Codex
@@ -5908,6 +5934,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       upstreamRes = await upstreamFetch(upstreamUrl, {
         method,
         headers,
+        wireDecompress: true,
+        omitConnection: req.headers.connection == null,
+        wireHeaders: headers.connection ? orderedUpstreamHeaders(req.rawHeaders, headers, upstreamUrl) : null,
         // Cancels the admission wait and the request itself when the client
         // goes away (see the listener's AbortController).
         signal: ctx.signal,

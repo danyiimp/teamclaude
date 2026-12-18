@@ -14,12 +14,31 @@
 import http from 'node:http';
 import https from 'node:https';
 import { ReadableStream } from 'node:stream/web';
+import { pipeline } from 'node:stream';
+import * as zlib from 'node:zlib';
 import { tunnelTls } from './sx.js';
 import { proxyForHost, proxyAgent } from './upstream-proxy.js';
 import { routingAgent } from './account-routing.js';
 import { AdmissionGate, DEFAULT_MAX_QUEUE, DEFAULT_QUEUE_TIMEOUT_MS } from './admission-gate.js';
 import { envVar } from './brand.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
+
+const createZstdDecompress = Reflect.get(zlib, 'createZstdDecompress');
+const decoders = {
+  gzip: () => zlib.createGunzip(),
+  'x-gzip': () => zlib.createGunzip(),
+  deflate: () => zlib.createInflate(),
+  br: () => zlib.createBrotliDecompress(),
+  ...(typeof createZstdDecompress === 'function' ? { zstd: () => createZstdDecompress() } : {}),
+};
+
+export function canDecodeAcceptEncoding(value) {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  return value.split(',').every(part => {
+    const encoding = part.split(';', 1)[0].trim().toLowerCase();
+    return encoding === 'identity' || Object.hasOwn(decoders, encoding);
+  });
+}
 
 // Pooled keep-alive agents for the direct (non-sx) path. Node's global fetch
 // multiplexes ALL requests to an origin over a SINGLE HTTP/2 connection; under
@@ -150,11 +169,11 @@ function headersTimeoutError(ms) {
 // attempt — including a post-429 retry — goes through that account's proxy.
 /** @param {Record<string, any>} [opts] */
 export function upstreamFetch(url, opts = {}, sx = null, useProxy = false) {
-  const { headersTimeoutMs, defaultHeadersTimeoutMs, queueTimeoutMs, routing, direct, ...fetchOpts } = opts;
+  const { headersTimeoutMs, defaultHeadersTimeoutMs, queueTimeoutMs, routing, direct, wireDecompress, omitConnection, wireHeaders, ...fetchOpts } = opts;
   const timeoutMs = resolveHeadersTimeout(headersTimeoutMs, defaultHeadersTimeoutMs);
   // The admission wait is a per-call option of the node:http paths only; the
   // global-fetch escape hatch is not gated (it has no socket pool to protect).
-  const nodeOpts = queueTimeoutMs == null ? fetchOpts : { ...fetchOpts, queueTimeoutMs };
+  const nodeOpts = queueTimeoutMs == null ? { ...fetchOpts, wireDecompress, omitConnection, wireHeaders } : { ...fetchOpts, queueTimeoutMs, wireDecompress, omitConnection, wireHeaders };
   // `direct`: a process on this machine (the local-AI instance), reached on
   // loopback and never through sx, an account's routing proxy or the fleet's
   // upstream proxy, any of which would carry its key off the machine.
@@ -305,16 +324,22 @@ function sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release) {
   return new Promise((resolve, reject) => {
     const req = transport.request(
       u,
-      { method: opts.method || 'GET', headers: opts.headers || {}, agent },
+      { method: opts.method || 'GET', headers: opts.wireHeaders || opts.headers || {}, agent },
       (res) => {
         clearTimeout(timer);
         const finish = () => { cleanupAbort(); release(); };
         res.once('end', finish);
         res.once('close', finish);
         res.once('error', finish);
-        resolve(makeResponse(res));
+        try {
+          resolve(makeResponse(res, opts.wireDecompress === true));
+        } catch (err) {
+          res.destroy();
+          reject(err);
+        }
       },
     );
+    if (opts.omitConnection) req.removeHeader('connection');
     const timer = setTimeout(() => req.destroy(headersTimeoutError(timeoutMs)), timeoutMs);
     timer.unref?.();
 
@@ -377,8 +402,16 @@ export function nodeToWeb(res) {
 }
 
 // Wrap a Node IncomingMessage as the subset of a fetch Response that server.js uses.
-function makeResponse(res) {
-  const web = nodeToWeb(res); // single web stream — one consumer either way
+function makeResponse(res, decompress = false) {
+  const encoding = String(res.headers['content-encoding'] || '').toLowerCase().trim();
+  let source = res;
+  if (decompress && encoding && encoding !== 'identity' && res.req?.method !== 'HEAD' && res.statusCode !== 204 && res.statusCode !== 304) {
+    const create = decoders[encoding];
+    if (!create) throw new Error('unsupported upstream content encoding');
+    source = create();
+    pipeline(res, source, () => {});
+  }
+  const web = nodeToWeb(source); // single web stream — one consumer either way
   const collect = async () => {
     const chunks = [];
     const reader = web.getReader();
