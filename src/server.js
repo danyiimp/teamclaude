@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import https from 'node:https';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { appendFile, createWriteStream, mkdirSync, writeSync } from 'node:fs';
@@ -20,7 +21,8 @@ import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
 import { upstreamFetch, upstreamPoolStatus, resolveHeadersTimeout } from './upstream-fetch.js';
 import { accountRefusal, creditsRequiredRefusal, isRefused } from './account-refusal.js';
-import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, providerForPath, providerForHost, interceptHostsFor, providerOf, isSubscriptionAccount, canServeProvider, DEFAULT_PROVIDER, PROVIDERS } from './provider.js';
+import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, providerForPath, providerForHost, interceptHostsFor, providerOf, isSubscriptionAccount, canServeProvider, isAntigravityAuxHost, antigravityOriginFor, DEFAULT_PROVIDER, PROVIDERS } from './provider.js';
+import { isPlaceholderBearer, isPlaceholderRefresh, placeholderTokenResponse, placeholderUserinfo, antigravityQuotaRefusal } from './antigravity-auth.js';
 import { matchAccounts } from './identity.js';
 import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
@@ -2452,6 +2454,79 @@ export function clientPassthroughOrigin({ authority, url, config, accounts = [] 
   return upstreamFor(sample || { provider }, null);
 }
 
+/**
+ * The origin of an intercepted Antigravity host a request arrived on (see
+ * antigravityOriginFor), or null.
+ * @param {any} req
+ * @param {any} config
+ * @returns {string|null}
+ */
+export function antigravityOriginOf(req, config) {
+  const host = hostOfAuthority(requestAuthority(req));
+  const origin = antigravityOriginFor(host);
+  return origin && interceptHostsFor(config?.accounts || []).includes(/** @type {string} */ (host)) ? origin : null;
+}
+
+/**
+ * The Antigravity helper host a request arrived on (see isAntigravityAuxHost),
+ * or null. Only while an Antigravity account makes the proxy intercept it.
+ * @param {any} req
+ * @param {any} config
+ * @returns {string|null}
+ */
+export function antigravityAuxHostOf(req, config) {
+  const host = hostOfAuthority(requestAuthority(req));
+  if (!host || !isAntigravityAuxHost(host)) return null;
+  return interceptHostsFor(config?.accounts || []).includes(host) ? host : null;
+}
+
+/**
+ * Serve a request on an Antigravity helper host. The placeholder login's two
+ * calls are answered here: its renewal at the token endpoint and its userinfo
+ * lookup. Anything else, including a real login's renewal, goes to the host
+ * as sent, on the client's own credential.
+ * @param {any} req
+ * @param {any} res
+ * @param {string} host
+ * @param {any} sx
+ * @param {any} config
+ */
+async function serveAntigravityAux(req, res, host, sx, config) {
+  const path = classificationPath(req.url);
+  const json = (/** @type {any} */ data) => {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(data));
+  };
+  if (host === 'www.googleapis.com' && req.method === 'GET' && /^\/oauth2\/v[23]\/userinfo$/.test(path)
+      && isPlaceholderBearer(req.headers.authorization)) {
+    req.resume();
+    json(placeholderUserinfo());
+    return;
+  }
+  let relayed = req;
+  if (host === 'oauth2.googleapis.com' && req.method === 'POST' && path === '/token') {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > 64 * 1024) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'request_too_large' }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    }
+    const body = Buffer.concat(chunks);
+    if (isPlaceholderRefresh(body)) {
+      json(placeholderTokenResponse());
+      return;
+    }
+    relayed = Object.assign(Readable.from([body]), { url: req.url, method: req.method, headers: req.headers });
+  }
+  await relayStream(relayed, res, `https://${host}`, sx, false, usageDimensionHeaderNames(/** @type {any} */ (config).proxy));
+}
+
 // Claude Code's session id is a UUID, but other clients tag sessions too, so
 // the shape is a conservative charset rather than the UUID grammar: wide enough
 // that a non-UUID client keeps its session tracking, tight enough that nothing
@@ -2785,7 +2860,13 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // calls on chatgpt.com — belongs to the client's own login there, not to
       // either pool, and goes to that host as sent (#492). Before the identity
       // plane below, which is Anthropic's.
-      const passthrough = clientPassthroughOrigin({ authority: requestAuthority(req), url: req.url, config, accounts: /** @type {any} */ (accountManager).accounts });
+      const auxHost = antigravityAuxHostOf(req, config);
+      if (auxHost) { await serveAntigravityAux(req, res, auxHost, sx, config); return; }
+      // Every request on an intercepted Antigravity host is the pool's, and goes
+      // back to that host (see antigravityOriginFor).
+      const antigravityOrigin = antigravityOriginOf(req, config);
+      if (antigravityOrigin) /** @type {any} */ (req).tcUpstreamOrigin = antigravityOrigin;
+      const passthrough = antigravityOrigin ? null : clientPassthroughOrigin({ authority: requestAuthority(req), url: req.url, config, accounts: /** @type {any} */ (accountManager).accounts });
       // Both relays drop the usage-dimension headers, as relayRaw above and the
       // forward path below do: on those paths the operator's labels stay here.
       // relayHttpForward, which in practice sees only third-party hosts (it
@@ -2793,7 +2874,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       if (passthrough) { await relayStream(req, res, passthrough, sx, shouldStripOverageHeaders(config), usageDimensionHeaderNames(/** @type {any} */ (config).proxy)); return; }
 
       const classifiedPath = classificationPath(req.url);
-      if (isClientCredentialPath(classifiedPath, config)) { await relayStream(req, res, upstream, sx, shouldStripOverageHeaders(config), usageDimensionHeaderNames(/** @type {any} */ (config).proxy)); return; }
+      if (!antigravityOrigin && isClientCredentialPath(classifiedPath, config)) { await relayStream(req, res, upstream, sx, shouldStripOverageHeaders(config), usageDimensionHeaderNames(/** @type {any} */ (config).proxy)); return; }
 
       // MITM-mode pin. A CONNECT carrying `Proxy-Authorization: Basic <acct>:…`
       // has no URL to hang a `/tc-acct/` prefix on — the path inside the tunnel
@@ -2910,7 +2991,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // this is, and a Codex Responses body carries `input`/`instructions` and
       // no `messages`, so the walk could only ever come back empty-handed — after
       // reading as far into a multi-megabyte body as its bound allows.
-      const provider = providerForPath(req.url, model);
+      const provider = antigravityOrigin ? 'antigravity' : providerForPath(req.url, model);
       const { conversation, pinKey, onMessage } = sessionId && provider === DEFAULT_PROVIDER
         ? placeConversation(accountManager, body, sessionId)
         : { conversation: null, pinKey: pinKeyFor(sessionId, null), onMessage: null };
@@ -4609,7 +4690,8 @@ export function exhaustedMessage(candidates, model, retryAfter) {
     return `${list.length === 1 ? 'account' : 'accounts'} ${shown}${unnamed ? ` and ${unnamed} more` : ''}`;
   };
   const blockers = [];
-  if (relogin.length) blockers.push(`${named(relogin)} ${relogin.length === 1 ? 'needs' : 'need'} re-login (run: teamclaude login)`);
+  const reloginCommand = relogin.every(a => providerOf(a) === 'antigravity') ? 'teamclaude login --antigravity' : 'teamclaude login';
+  if (relogin.length) blockers.push(`${named(relogin)} ${relogin.length === 1 ? 'needs' : 'need'} re-login (run: ${reloginCommand})`);
   if (refused.length) blockers.push(`${named(refused)} ${refused.length === 1 ? 'was' : 'were'} refused by upstream (see: teamclaude status)`);
   if (unreachable.length) {
     blockers.push(`${named(unreachable)} cannot reach ${unreachable.length === 1 ? 'its' : 'their'} routing proxy (see: teamclaude routing <name>)`);
@@ -5754,13 +5836,23 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       'retry-after': String(retryAfter),
       ...(waitsOnQuota ? exhaustionQuotaHeaders(retryAfter, now) : {}),
     });
-    res.end(JSON.stringify({
-      type: 'error',
+    const message = exhaustedMessage(candidates, ctx.model, retryAfter);
+    const details = exhaustedDetails(candidates, retryAfter, wait.resetAt);
+    // agy reads a Google error: a spent quota there is RESOURCE_EXHAUSTED
+    // with a QUOTA_EXHAUSTED reason, which it stops on instead of retrying.
+    res.end(JSON.stringify(ctx.provider === 'antigravity' ? {
       error: {
-        type: 'rate_limit_error',
-        message: exhaustedMessage(candidates, ctx.model, retryAfter),
-        details: exhaustedDetails(candidates, retryAfter, wait.resetAt),
+        code: 429,
+        message,
+        status: 'RESOURCE_EXHAUSTED',
+        details: [
+          { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'QUOTA_EXHAUSTED', domain: 'teamclaude', metadata: { quotaResetDelay: `${retryAfter}s`, error_code: details.error_code, ...(details.resets_at ? { quotaResetTimeStamp: details.resets_at } : {}) } },
+          { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: `${retryAfter}s` },
+        ],
       },
+    } : {
+      type: 'error',
+      error: { type: 'rate_limit_error', message, details },
     }));
     return;
   }
@@ -5886,7 +5978,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // token the account holds now or one it has already replaced.
   const sentCredential = account.credential;
 
-  const upstreamUrl = `${localEndpoint ? localEndpoint.url : upstreamFor(account, upstream)}${req.url}`;
+  // An intercepted Antigravity request returns to the host it was sent to,
+  // unless the account names an upstream of its own.
+  const origin = req.tcUpstreamOrigin && providerOf(account) === 'antigravity' && !account.upstream
+    ? req.tcUpstreamOrigin : upstreamFor(account, upstream);
+  const upstreamUrl = `${localEndpoint ? localEndpoint.url : origin}${req.url}`;
   const method = req.method;
 
   // An upstream that keeps no thread state would receive only this turn's delta
@@ -6106,10 +6202,14 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // account-wide block. The same body-idle deadline as the relay applies;
     // a timed-out read cancels the stream and takes the transport failure path.
     const status = upstreamRes.status;
+    // A Cloud Code 429 states a spent quota in its body, not in headers.
+    /** @type {{ quota: boolean, resetSeconds?: number|null }|null} */
+    let antigravityQuota = null;
     if ([400, 402, 403, 429].includes(status) && upstreamBody && !res.headersSent
         && isJsonContentType(upstreamRes.headers.get('content-type'))) {
       const inspected = await holdBody(upstreamBody, ERROR_BODY_INSPECTION_LIMIT);
       const bytes = inspected.buf;
+      if (status === 429 && bytes && providerOf(account) === 'antigravity') antigravityQuota = antigravityQuotaRefusal(bytes);
       const credits = creditsRequiredRefusal(status, bytes);
       // A 429 that reports a spent quota window is the account's verdict, and
       // keeps the quota path below whatever its body says about credits: the
@@ -6163,7 +6263,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // overage status of `rejected` is the normal state of a subscription
     // without extra usage and says nothing about this request.
     const quotaWindowRejected = ['5h', '7d', '7d_oi'].some(w => rateLimitHeaders[`anthropic-ratelimit-unified-${w}-status`] === 'rejected')
-      || codexSpentWindows(rateLimitHeaders).length > 0;
+      || codexSpentWindows(rateLimitHeaders).length > 0 || !!antigravityQuota?.quota;
     const nonRetryable429 = upstreamRes.status === 429 && !quotaWindowRejected
       && upstreamRes.headers.get('x-should-retry')?.trim().toLowerCase() === 'false';
     // This refusal is about the request, even if it carries incidental quota
@@ -6246,7 +6346,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const codexAccountSpent = spentCodexWindows.some(isAccountWideCodexWindow);
       const generalRejected = rl['anthropic-ratelimit-unified-5h-status'] === 'rejected'
         || rl['anthropic-ratelimit-unified-7d-status'] === 'rejected'
-        || codexAccountSpent;
+        || codexAccountSpent || !!antigravityQuota?.quota;
       const fableRejected = rl['anthropic-ratelimit-unified-7d_oi-status'] === 'rejected' && !generalRejected;
       const codexFamilyRejected = spentCodexWindows.length > 0 && !generalRejected;
       if ((generalRejected || fableRejected || codexFamilyRejected) && (creditsRecheck || retryCount < maxRetries)) {
@@ -6263,7 +6363,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           // later request for it pays one refusal here before it rotates.
           console.log(`[TeamClaude] ${safeLine(spentCodexWindows.join(', '), 80)} spent on "${account.name}" — switching account for this request`);
         } else {
-          const hold = Math.min(Math.max(retryAfter, 1), 3600);
+          // An Antigravity quota names its own reset. Held for it up to the
+          // length of its 5-hour window: past that a weekly limit is simply
+          // asked about again.
+          const hold = antigravityQuota?.quota
+            ? Math.min(Math.max(antigravityQuota.resetSeconds ?? retryAfter, 1), 5 * 3600)
+            : Math.min(Math.max(retryAfter, 1), 3600);
           // Name the spent window when the headers said which: "which one" is
           // the first thing an operator asks of a rejection, and a 5-hour
           // window reads very differently from a weekly one. A model-scoped

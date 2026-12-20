@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
 import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider, canBillPastPlan, accountProviderBound, isProviderBound } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
+import { refreshAntigravityToken } from './antigravity-auth.js';
 import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit, parseCodexCredits, codexCreditsSpendable } from './codex-quota.js';
 import { sameIdentity, sameOrg, distinctAccounts } from './identity.js';
 import { weeklyBucketForModel, familyLabel, modelGlobMatches, modelFamily, gatingUtilization, resolveMaxUsage, spendCapReached, resolveSwitchThreshold, sanitizeSwitchThreshold, WEEKLY_BUCKET_KEYS } from './model.js';
@@ -856,6 +857,9 @@ function makeAccount(acct, index, listener = null) {
     // that id. The Anthropic counterpart is `accountUuid`, which is patched
     // into the request body instead.
     accountId: acct.accountId || null,
+    // The Google OAuth client an Antigravity token was minted by, when known;
+    // its renewal needs that client (antigravity-auth.js).
+    oauthClientId: acct.oauthClientId || null,
     userId: acct.userId || null,
     accountUuid: acct.accountUuid || null,
     // Claude Code install id to put in metadata.user_id.device_id when this
@@ -1147,6 +1151,7 @@ export class AccountManager {
    * @param {Function} [opts.refreshFn]
    * @param {(account: Record<string, any>, refresh: () => Promise<any>, info: { force: boolean }) => Promise<any>} [opts.refreshCoordinator]  wraps every token refresh (credential-sync.js takes it through a shared lock); the default just refreshes. Resolving null keeps the current token: nothing is written and nothing is announced
    * @param {Function} [opts.codexRefreshFn]
+   * @param {Function} [opts.antigravityRefreshFn]
    * @param {number} [opts.throttleProbeFloorMs]
    * @param {number} [opts.familyStaleMs]
    * @param {number} [opts.statusStaleMs]
@@ -1163,13 +1168,14 @@ export class AccountManager {
    * @param {string} [opts.advisorEligibility]  'strict' (default) or 'prefer'
    * @param {{ host: string, port: number }|null} [opts.listener]  this server's own address, so an accounts[].routing that points back at it is refused (see accountRouting)
    */
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, antigravityRefreshFn = refreshAntigravityToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null } = {}) {
     // How long a just-minted token is trusted against a forced refresh.
     this._forcedRefreshFloorMs = forcedRefreshFloorMs;
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
     // OAuth token refresh.
     this._refreshFn = refreshFn;
     this._codexRefreshFn = codexRefreshFn;
+    this._antigravityRefreshFn = antigravityRefreshFn;
     this._refreshCoordinator = refreshCoordinator;
     // Kept for accounts added at runtime, which go through the same guard.
     this.listener = listener;
@@ -8203,7 +8209,7 @@ export class AccountManager {
         // A hold keeps its own reason: the guard is armed by the same refusal that set it.
         if (account.errorReason?.code === 'account_on_hold') account.status = 'error';
         else this._needsLogin(account, 'refresh_rejected', 'its refresh token was already rejected');
-        console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" still holds a rejected refresh token — run: teamclaude login`);
+        console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" still holds a rejected refresh token — run: ${loginCommandFor(account)}`);
       }
       return;
     }
@@ -8263,9 +8269,14 @@ export class AccountManager {
         // known good. A coordinator answer taken from the store is not.
         let minted = false;
         const refresh = async (/** @type {{ budgetMs?: number }} */ opts = {}) => {
-          const tokens = await (providerOf(account) === 'codex'
+          const provider = providerOf(account);
+          const tokens = await (provider === 'codex'
             ? this._codexRefreshFn(sent, undefined, account.routing || null, opts)
-            : this._refreshFn(sent, undefined, account.routing || null, opts));
+            : provider === 'antigravity'
+              ? this._antigravityRefreshFn(sent, { clientId: account.oauthClientId }, account.routing || null, opts)
+              : this._refreshFn(sent, undefined, account.routing || null, opts));
+          // The client that renewed it is the one to ask next time.
+          if (provider === 'antigravity' && tokens?.clientId) account.oauthClientId = tokens.clientId;
           minted = true;
           // A rotation of the token held: its date is the earlier of the one
           // held and the one this response stated, never a later one.
@@ -8376,7 +8387,7 @@ export class AccountManager {
             // different follow-ups (#629). Bounded by oauthErrorSummary.
             const why = typeof err.oauthError === 'string' ? ` ${safeLine(err.oauthError, 140)}` : '';
             this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
-            console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
+            console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: ${loginCommandFor(account)}`);
           }
           // Unlike markRefused, a hold found on refresh is reported to credential
           // sync: the refresh token itself was refused, as for a dead one.
