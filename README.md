@@ -24,6 +24,7 @@ teamclaude login     # browser OAuth, run it once per account
 teamclaude server    # start the proxy, shows the TUI
 teamclaude run       # in another terminal: Claude Code through the proxy
 teamclaude run --codex  # or the Codex CLI, on the pool's Codex accounts
+teamclaude run --agy    # or Google Antigravity's agy, on the pool's Antigravity accounts (fork)
 ```
 
 Already logged into Claude Code? `teamclaude import` takes its credentials instead of a fresh OAuth round. A container image is on GHCR — see [Running in a container](docs/usage.md#running-in-a-container). API keys, and one email holding accounts in several orgs, are covered in [docs/accounts.md](docs/accounts.md).
@@ -42,6 +43,7 @@ Already logged into Claude Code? `teamclaude import` takes its credentials inste
 - Separately opts subscriptions into using remaining included quota and then paid usage credits before lower-priority API capacity (`preferExtraUsage`, alongside `allowExtraUsage`). Manual subscription switches and conversation pins yield to eligible included quota. Eligible route pins, explicit API choices and hard restrictions still apply.
 - Refreshes OAuth tokens before they expire and writes them back to config. Client refreshes pass through untouched.
 - Pools OpenAI Codex subscriptions alongside Claude accounts (experimental): the Codex CLI is routed through the same proxy, by config or transparently through the MITM proxy, and rotates on its own quota.
+- Pools Google Antigravity accounts (Google AI Pro / Ultra) for `agy` the same way, through the MITM proxy or `CLOUD_CODE_URL` (this fork; see [Fork additions](docs/custom-fork.md#antigravity-provider)).
 - Takes any Anthropic-compatible API (DeepSeek, GLM) as a low-priority fallback for when the Claude accounts are done.
 - Sends one account's traffic through its own HTTP or SOCKS proxy (`login --routing "socks5h://user:pass@host:1080"`), sign-in and token refresh included, and leaves every other account alone. If that proxy goes down, the request fails over to the next account.
 - No dependencies. Node built-ins only.

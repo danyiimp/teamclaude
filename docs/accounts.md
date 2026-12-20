@@ -395,6 +395,12 @@ Every account entry carries an `id`, added the first time the config is read and
 
 Hand edits are fine. Leave the `id` alone and it keeps working; delete it and a new one is issued on the next read. If you copy an account block to make a second entry, the duplicated `id` is spotted on the next read and the later of the two gets a fresh one.
 
+## Antigravity accounts (fork)
+
+Google accounts signed in to Google Antigravity serve the Antigravity CLI (`agy`):
+`teamclaude login --antigravity` (or `--import` to take agy's own login), then `teamclaude run --agy`. See
+[Antigravity provider](custom-fork.md#antigravity-provider).
+
 ## Codex accounts (experimental)
 
 An OpenAI Codex subscription can be pooled alongside your Claude accounts.

@@ -215,6 +215,7 @@ export function expiryAfterReplacement(held, next) {
  */
 export function loginCommandFor(account) {
   if (providerOf(account) === 'codex') return 'teamclaude login --codex';
+  if (providerOf(account) === 'antigravity') return 'teamclaude login --antigravity';
   return isLongLived(account) ? 'teamclaude login --long-lived' : 'teamclaude login';
 }
 
