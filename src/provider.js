@@ -62,6 +62,18 @@ export const PROVIDERS = {
     // dead-socket guard useful while leaving a long reasoning turn alone.
     headersTimeoutMs: 300_000,
   },
+  // Google Antigravity (`agy`): a Google AI subscription signed in with OAuth,
+  // spent through Cloud Code PA's `v1internal` API. The account is the bearer
+  // token alone, so nothing in the body changes.
+  antigravity: {
+    id: 'antigravity',
+    label: 'Antigravity',
+    upstream: 'https://daily-cloudcode-pa.googleapis.com',
+    rewritesBody: false,
+    // A streamed turn holds the response head while the model thinks, as the
+    // ChatGPT backend does.
+    headersTimeoutMs: 300_000,
+  },
 };
 
 export const DEFAULT_PROVIDER = 'anthropic';
@@ -167,7 +179,33 @@ const PROVIDER_HOSTS = {
   'api.anthropic.com': 'anthropic',
   'open.bigmodel.cn': 'glm',
   'chatgpt.com': 'codex',
+  'daily-cloudcode-pa.googleapis.com': 'antigravity',
+  'aicode.googleapis.com': 'antigravity',
 };
+
+// Hosts an agy signed in with the placeholder login (antigravity-auth.js)
+// reaches besides Cloud Code: it renews the placeholder at the token endpoint
+// and looks its owner up at userinfo. Intercepted with the Antigravity hosts;
+// the proxy answers the placeholder's calls itself and relays every other
+// request to the host as sent, on the client's own credential.
+const ANTIGRAVITY_AUX_HOSTS = ['oauth2.googleapis.com', 'www.googleapis.com'];
+
+/**
+ * The origin an intercepted Antigravity request goes back to: the host agy
+ * asked for. agy reaches two Google APIs with the same token, Cloud Code
+ * (`v1internal:*`) and AI Code (`aicode.googleapis.com`, `v1alpha:*`,
+ * `v1main:*`), so on these hosts the host, not the path, says which pool
+ * serves the request and where it is sent. Null for any other host.
+ * @param {string|null|undefined} host
+ */
+export function antigravityOriginFor(host) {
+  return host && PROVIDER_HOSTS[host] === 'antigravity' ? `https://${host}` : null;
+}
+
+/** Whether `host` is one of the Antigravity placeholder helper hosts. */
+export function isAntigravityAuxHost(host) {
+  return ANTIGRAVITY_AUX_HOSTS.includes(host);
+}
 
 // Hosts adjacent to a provider that must NOT be intercepted.
 //
@@ -205,6 +243,7 @@ export function interceptHostsFor(accounts = []) {
     // Anthropic-only fleet never has its ChatGPT traffic terminated.
     if (id === DEFAULT_PROVIDER || accounts.some(a => providerOf(a) === id)) wanted.add(host);
   }
+  if (accounts.some(a => providerOf(a) === 'antigravity')) for (const host of ANTIGRAVITY_AUX_HOSTS) wanted.add(host);
   return [...wanted];
 }
 
@@ -221,6 +260,11 @@ export function isKnownProvider(id) {
 // passthrough — the proxy forwards the path verbatim and never rewrites it —
 // and it keeps the Codex namespace clearly separated from Anthropic's `/v1/*`.
 const CODEX_PATHS = ['/backend-api/codex'];
+
+// Cloud Code PA's RPCs are `POST /v1internal:<method>` (and a few
+// `/v1internal/…` resources). agy pointed at the proxy by CLOUD_CODE_URL, or
+// intercepted on daily-cloudcode-pa.googleapis.com, sends exactly these.
+const ANTIGRAVITY_PATH = /^\/v1internal(?:[:/]|$)/;
 
 const GLM_MODEL = /^glm(?:-|$)/i;
 const CLAUDE_MODEL = /^claude(?:-|$)/i;
@@ -240,6 +284,9 @@ const CLAUDE_MODEL = /^claude(?:-|$)/i;
  * model ids the GLM account's `modelMap` (a `"*"` key included) translates.
  */
 export function providerForPath(url, model = null) {
+  // Antigravity serves Claude models too, under its own path: its body's model
+  // must not draw it into the GLM switch below.
+  if (ANTIGRAVITY_PATH.test(classificationPath(url))) return 'antigravity';
   if (typeof model === 'string') {
     if (GLM_MODEL.test(model)) return 'glm';
     if (envVar('ALL_ANTHROPIC_TO_GLM') === '1' && CLAUDE_MODEL.test(model)) return 'glm';
@@ -263,7 +310,7 @@ export function providerForPath(url, model = null) {
  * Mutates `headers` in place, mirroring how the forward path already builds
  * them. Returns nothing: the caller owns the object.
  *
- * - Anthropic OAuth and Codex both use `Authorization: Bearer`.
+ * - Anthropic OAuth, Codex and Antigravity use `Authorization: Bearer`.
  * - Anthropic API keys and GLM use `x-api-key`.
  * - Codex additionally needs `ChatGPT-Account-Id`, which is how OpenAI scopes
  *   a token to one ChatGPT account. It is the direct counterpart of the
@@ -279,6 +326,10 @@ export function applyAuthHeaders(headers, account) {
   if (provider === 'codex') {
     headers['authorization'] = `Bearer ${account.credential}`;
     if (account.accountId) headers['chatgpt-account-id'] = account.accountId;
+    return;
+  }
+  if (provider === 'antigravity') {
+    headers['authorization'] = `Bearer ${account.credential}`;
     return;
   }
   if (account.type === 'oauth') {

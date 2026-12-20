@@ -2187,7 +2187,7 @@ export class TUI {
    *  OAuth Claude or Codex login, not an API key or a third-party backend.
    *  @param {Record<string, any>} account */
   _holdsResets(account) {
-    return account.type === 'oauth' && (providerOf(account) === 'codex' || !account.upstream);
+    return account.type === 'oauth' && (providerOf(account) === 'codex' || (!account.upstream && providerOf(account) !== 'antigravity'));
   }
 
   /** Where a closing resets or login panel goes: back to the manage screen it

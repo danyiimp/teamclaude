@@ -1,6 +1,7 @@
 import { setRefreshTokenExpiry } from './refresh-token-expiry.js';
 import { importCredentials } from './oauth.js';
 import { importCodexCredentials, DEFAULT_CODEX_CREDENTIALS_PATH } from './codex-auth.js';
+import { importAntigravityCredentials, AGY_STORE } from './antigravity-auth.js';
 import { providerOf } from './provider.js';
 
 /**
@@ -14,7 +15,11 @@ import { providerOf } from './provider.js';
  */
 export function credentialFile(acct) {
   if (acct.type !== 'oauth') return null;
-  return acct.importFrom || (providerOf(acct) === 'codex' && !acct.accessToken ? DEFAULT_CODEX_CREDENTIALS_PATH : null);
+  if (acct.importFrom) return acct.importFrom;
+  if (acct.accessToken) return null;
+  // An Antigravity entry with no token reads agy's own login the same way.
+  return providerOf(acct) === 'codex' ? DEFAULT_CODEX_CREDENTIALS_PATH
+    : providerOf(acct) === 'antigravity' ? AGY_STORE : null;
 }
 
 /**
@@ -24,7 +29,9 @@ export function credentialFile(acct) {
  * @returns {Promise<Record<string, any>>}
  */
 export function importAccountCredentials(acct, from) {
-  return providerOf(acct) === 'codex' ? importCodexCredentials(from) : importCredentials(from);
+  const provider = providerOf(acct);
+  if (provider === 'antigravity') return importAntigravityCredentials(from);
+  return provider === 'codex' ? importCodexCredentials(from) : importCredentials(from);
 }
 
 /**

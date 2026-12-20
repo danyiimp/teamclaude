@@ -229,6 +229,7 @@ export function fallbackRows(status) {
 
 export function providerLabel(provider) {
   if (provider === 'codex') return 'Codex';
+  if (provider === 'antigravity') return 'Antigravity';
   if (provider === 'anthropic') return 'Claude';
   return provider || 'Unknown';
 }

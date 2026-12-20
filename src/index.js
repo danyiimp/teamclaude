@@ -35,6 +35,7 @@ import {
 } from './identity.js';
 import { resolveAccounts } from './resolve-accounts.js';
 import { loginCodex, startCodexLogin } from './codex-auth.js';
+import { loginAntigravity, importAntigravityCredentials, agyLoginState, seedPlaceholderLogin, AGY_STORE } from './antigravity-auth.js';
 import { isRemoteSession, openBrowser, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
 import { providerOf, canServeProvider } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
@@ -963,6 +964,11 @@ async function serverCommand() {
       // always listens on 1455, because `ssh -L 1455:localhost:1455` makes it
       // reachable from the laptop.
       loginAccount: async (/** @type {Record<string, any>} */ account, /** @type {{ signal?: AbortSignal, onPrompt?: (prompt: import('./login-flow.js').LoginPrompt) => void }} */ { signal, onPrompt } = {}) => {
+        // The Antigravity sign-in is a pasted code from Google's own page, with
+        // no panel flow: a Claude sign-in here would add a Claude account instead.
+        if (account && providerOf(account) === 'antigravity') {
+          throw new Error('an Antigravity account signs in from a terminal: teamclaude login --antigravity');
+        }
         const remote = isRemoteSession();
         let outcome;
         if (account && providerOf(account) === 'codex') {
@@ -1696,6 +1702,69 @@ async function upsertCodexAccount(requestedName, creds, routing = null, storeRou
   return outcome;
 }
 
+/**
+ * `teamclaude login --antigravity` — sign a Google account in to Antigravity
+ * (consent link, pasted code), or with `--import [file]` take the login agy
+ * itself holds (its Keychain item on macOS, else its token file). Stored as a
+ * row of its own: Google does not rotate the refresh token, so the row and agy
+ * renew it independently.
+ */
+async function loginAntigravityCommand() {
+  const loaded = await loadOrCreateConfig();
+  const { routing, store } = loginRouting(loaded);
+  await requireWorkingRouting(routing, upstreamFor({ type: 'oauth', provider: 'antigravity' }, loaded.upstream));
+  const importing = args.includes('--import');
+  /** @type {{ accessToken: string, refreshToken: string, expiresAt: number|null, email?: string, clientId?: string }} */
+  let creds;
+  try {
+    if (importing) {
+      const from = argValue('--import');
+      creds = await importAntigravityCredentials(from && !from.startsWith('--') ? from : AGY_STORE);
+    } else {
+      const remote = isRemoteSession();
+      creds = await loginAntigravity({ noBrowser: args.includes('--no-browser') || remote, routing });
+    }
+  } catch (err) {
+    console.error(`Antigravity ${importing ? 'import' : 'login'} failed: ${sanitizeText(err?.message || err)}`);
+    process.exit(1);
+  }
+  if (!creds?.refreshToken) {
+    console.error('Antigravity login carried no refresh token; nothing to pool.');
+    process.exit(1);
+  }
+  const requested = argValue('--name');
+  /** @type {Record<string, any>|null} */
+  let signedIn = null;
+  await atomicConfigUpdate(config => {
+    const name = requested || creds.email
+      || `antigravity-${config.accounts.filter(a => providerOf(a) === 'antigravity').length + 1}`;
+    const account = {
+      name,
+      type: 'oauth',
+      provider: 'antigravity',
+      source: importing ? 'agy' : 'login',
+      accessToken: creds.accessToken,
+      refreshToken: creds.refreshToken,
+      expiresAt: creds.expiresAt,
+      ...(creds.clientId ? { oauthClientId: creds.clientId } : {}),
+      ...(routing && store ? { routing: routingToUrl(routing) } : {}),
+    };
+    const idx = config.accounts.findIndex(a => providerOf(a) === 'antigravity' && a.name === name);
+    if (idx >= 0) {
+      config.accounts[idx] = { ...config.accounts[idx], ...account };
+      if (!creds.clientId) delete config.accounts[idx].oauthClientId;
+      console.log(`Updated account "${name}"`);
+      signedIn = config.accounts[idx];
+    } else {
+      config.accounts.push(account);
+      console.log(`Added account "${name}"`);
+      signedIn = account;
+    }
+  });
+  console.log(`Saved to ${getConfigPath()}`);
+  if (signedIn) await recordSignInWithCallback(signedIn);
+}
+
 async function loginCommand() {
   if (args.includes('--long-lived')) {
     if (['--api', '--codex', '--oauth'].some(f => args.includes(f))) {
@@ -1730,6 +1799,10 @@ async function loginCommand() {
     await loginCodexCommand();
     return;
   }
+  if (args.includes('--antigravity')) {
+    await loginAntigravityCommand();
+    return;
+  }
 
   // Default to OAuth if not a TTY
   if (!process.stdout.isTTY) {
@@ -1743,12 +1816,14 @@ async function loginCommand() {
   console.log('  1. Claude subscription  (Pro, Max, Team, Enterprise)');
   console.log('  2. Anthropic API key    (Console API billing)');
   console.log('  3. Codex subscription   (ChatGPT Plus, Pro, Team)');
+  console.log('  4. Antigravity          (Google AI Pro / Ultra, for agy)');
   console.log('');
   const choice = await new Promise(resolve => rl.question('Choice [1]: ', resolve));
   rl.close();
 
   switch (choice.trim() || '1') {
     case '3': await loginCodexCommand(); break;
+    case '4': await loginAntigravityCommand(); break;
     case '1': await loginOAuthCommand(); break;
     case '2': await loginApiCommand(); break;
     default:
@@ -1928,6 +2003,7 @@ async function runCommand() {
   // here, not at module level: the command switch at the top of this file runs
   // before any `const` below it is initialized.
   const CODEX_HOST = 'chatgpt.com';
+  const AGY_HOST = 'daily-cloudcode-pa.googleapis.com';
 
   // Args after 'run'. teamclaude flags (e.g. --no-mitm) are recognized only
   // before an optional `--` separator; everything after `--` goes verbatim to
@@ -1953,14 +2029,20 @@ async function runCommand() {
   // --codex launches the Codex CLI instead of Claude Code, against the pool's
   // Codex accounts. Same proxy, same two routes, same pin.
   const codex = tcFlags.includes('--codex');
-  const client = codex ? 'codex' : 'claude';
+  // --agy launches Google Antigravity's CLI against the pool's Antigravity accounts.
+  const agy = !codex && tcFlags.includes('--agy');
+  const client = codex ? 'codex' : agy ? 'agy' : 'claude';
   let claudeArgs = sep >= 0
     ? rest.slice(sep + 1)
-    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--codex' && a !== '--no-surfaces' && a !== '--statusline');
+    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--codex' && a !== '--agy' && a !== '--no-surfaces' && a !== '--statusline');
   // Nothing would serve the session: said here, rather than left to Codex to
   // report as a 4xx from a pool that has no account for it.
   if (codex && !(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'codex')) {
     console.error('[TeamClaude] No Codex account in the pool. Add one with: teamclaude login --codex');
+    process.exit(1);
+  }
+  if (agy && !(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'antigravity')) {
+    console.error('[TeamClaude] No Antigravity account in the pool. Add one with: teamclaude login --antigravity');
     process.exit(1);
   }
 
@@ -2024,6 +2106,41 @@ async function runCommand() {
     claudeArgs = [...launch.args, ...claudeArgs];
     if (route === 'mitm' && inheritedNoProxy.some(bypassesAllHosts)) {
       console.error(`[TeamClaude] NO_PROXY=* ignored: it would send ${CODEX_HOST} around the proxy (no rotation). Use --no-mitm for the base-URL route.`);
+    }
+    if (tcAcct) console.error(`[TeamClaude] Pinned to account "${tcAcct}" (TC_ACCT)`);
+  } else if (agy && await isProxyUp(port)) {
+    // agy honours HTTPS_PROXY with AGY_CA_CERT for its TLS trust, and
+    // CLOUD_CODE_URL as its Cloud Code base URL. The MITM route also serves an
+    // agy that is not signed in: it is seeded with the pool placeholder login,
+    // whose renewal and userinfo calls the proxy answers itself.
+    const login = await agyLoginState({ env });
+    if (useMitm) {
+      const certs = await ensureCerts(mitmHosts(config), { keep: true });
+      const missing = chainShortfall(certs.caCertPem, certs.leafCertPem, mitmHosts(config)).shortfall;
+      if (hostMode(AGY_HOST, config) !== 'rewrite' || missing?.startsWith('does not name')) {
+        console.error(`[TeamClaude] The running proxy does not intercept ${AGY_HOST} yet${missing ? ` (its certificate ${missing})` : ''}. Restart the proxy, or use --no-mitm with a signed-in agy.`);
+        process.exit(1);
+      }
+      if (certs.renewal) console.error(`[TeamClaude] The MITM certificate ${certs.renewal}. The running proxy presents it, so it is kept; restart the proxy to renew it.`);
+      const userinfo = tcAcct
+        ? `${encodePinComponent(tcAcct)}:${encodePinComponent(config.proxy?.apiKey || '')}@`
+        : '';
+      const proxyUrl = `http://${userinfo}127.0.0.1:${port}`;
+      env.HTTPS_PROXY = env.HTTP_PROXY = env.https_proxy = env.http_proxy = proxyUrl;
+      env.NO_PROXY = env.no_proxy = mergeNoProxy(process.env.NO_PROXY, process.env.no_proxy);
+      env.AGY_CA_CERT = certs.caPath;
+      delete env.CLOUD_CODE_URL;
+      if (login !== 'login') {
+        await seedPlaceholderLogin();
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1';
+        console.error('[TeamClaude] agy is not signed in here: it runs on the pool placeholder login.');
+      }
+    } else {
+      if (login !== 'login') {
+        console.error('[TeamClaude] --no-mitm needs agy signed in (agy login): the placeholder login is served only through the forward proxy.');
+        process.exit(1);
+      }
+      env.CLOUD_CODE_URL = tcAcct ? `http://127.0.0.1:${port}/tc-acct/${encodePinComponent(tcAcct)}` : `http://127.0.0.1:${port}`;
     }
     if (tcAcct) console.error(`[TeamClaude] Pinned to account "${tcAcct}" (TC_ACCT)`);
   } else if (await isProxyUp(port)) {
@@ -2098,7 +2215,7 @@ async function runCommand() {
   // Use spawnSync so the Node process blocks entirely — behaves like execvp.
   const startedAt = Date.now();
   // The plugin and status line are Claude Code's: a Codex session gets neither.
-  const surfaces = codex || noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd(), process.env, process.platform, { statusLine });
+  const surfaces = client !== 'claude' || noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd(), process.env, process.platform, { statusLine });
   const result = spawnSync(client, [...surfaces, ...claudeArgs], {
     stdio: 'inherit',
     shell: process.platform === 'win32',
@@ -2107,7 +2224,7 @@ async function runCommand() {
 
   if (result.error) {
     if (/** @type {CodedError} */ (result.error).code === 'ENOENT') {
-      console.error(`${codex ? 'The Codex CLI' : 'Claude Code'} not found in PATH. Install it first.`);
+      console.error(`${codex ? 'The Codex CLI' : agy ? 'agy (Google Antigravity CLI)' : 'Claude Code'} not found in PATH. Install it first.`);
     } else {
       console.error(`Failed to start ${client}: ${result.error.message}`);
     }
@@ -2121,7 +2238,7 @@ async function runCommand() {
   // that quickly and that badly, say which login it was. Only a hint: the
   // child's own output is what was shown, and a fast non-zero exit with a
   // stale local login is the shape of that failure, not proof of it.
-  if (!codex && result.status && Date.now() - startedAt < LOCAL_LOGIN_HINT_WINDOW_MS && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
+  if (client === 'claude' && result.status && Date.now() - startedAt < LOCAL_LOGIN_HINT_WINDOW_MS && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
     const hint = await localLoginHint({ read: importCredentials, expired: isTokenExpired });
     if (hint) console.error(`[TeamClaude] ${hint}`);
   }
@@ -2833,6 +2950,7 @@ async function accountsCommand() {
     const tier = hasProfile ? (p.hasClaudeMax ? 'Max' : p.hasClaudePro ? 'Pro' : 'subscription') : null;
     const status = hasProfile ? `Claude ${tier}`
       : providerOf(a) === 'codex' ? 'Codex'
+      : providerOf(a) === 'antigravity' ? 'Antigravity'
       : a.upstream ? 'third-party backend'
       : isLongLived(a) ? 'long-lived token, inference only'
       : `unknown (${p?.error || 'no token'})`;
@@ -4006,6 +4124,8 @@ Commands:
                       makes: inference only, never refreshed, no usage reads
   login --codex       Codex (ChatGPT) login via browser; on a terminal the address
                       the browser lands on can be pasted instead (--no-browser)
+  login --antigravity Google Antigravity (agy) login: consent link + pasted code;
+                      --import [file] takes the login agy itself holds instead
   login --api         Add an API key account (a last resort by default:
                       --priority <n> to place it, 0 = level with the rest)
   env [--mitm|--no-mitm]
@@ -4014,7 +4134,7 @@ Commands:
                       config's defaultClientMode is "base-url"; a flag decides
                       per call. Handy for agent multiplexers that spawn claude
                       themselves instead of via 'teamclaude run'
-  run [--codex] [--no-mitm] [--auto-fallback] [--no-surfaces] [--statusline] [-- args...]
+  run [--codex|--agy] [--no-mitm] [--auto-fallback] [--no-surfaces] [--statusline] [-- args...]
                       Run Claude Code through the proxy (errors if it's down,
                       unless --auto-fallback launches claude directly instead).
                       Routes via an HTTPS forward proxy + local CA by default, so
@@ -4023,7 +4143,9 @@ Commands:
                       the session to one account (see Environment below).
                       --codex runs the Codex CLI on the pool's Codex accounts
                       instead; --no-mitm then points it at the proxy with -c
-                      overrides, leaving ~/.codex/config.toml alone
+                      overrides, leaving ~/.codex/config.toml alone.
+                      --agy runs agy on the pool's Antigravity accounts; an agy
+                      that is not signed in gets the pool placeholder login
   alias               Print a shell alias so plain 'claude' routes via the proxy
                       (--install to write it to your shell rc; --uninstall to remove)
   codex-config        Print the config.toml entry that points every Codex CLI on
@@ -4136,6 +4258,7 @@ Options:
   --headless          Run the server without the interactive TUI (for backgrounding)
   --no-mitm           (run) skip the forward proxy; route via ANTHROPIC_BASE_URL only
   --codex             (run) launch the Codex CLI instead of Claude Code
+  --agy               (run) launch agy (Google Antigravity) instead of Claude Code
   --auto-fallback     (run) if the proxy is down, launch claude directly instead
                       of erroring out (bypasses the proxy: no rotation)
   --no-surfaces       (run) do not add teamclaude's plugin (/switch, Stop hook)
