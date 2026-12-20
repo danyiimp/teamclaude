@@ -29,6 +29,7 @@ env:
 
 jobs:
   docker:
+    if: github.event_name != 'push' || !github.event.repository.fork
     name: build and push
     runs-on: ubuntu-latest
     permissions:
