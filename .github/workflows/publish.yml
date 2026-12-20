@@ -23,6 +23,7 @@ on:
 
 jobs:
   publish:
+    if: github.event_name != 'push' || !github.event.repository.fork
     name: publish to npm
     runs-on: ubuntu-latest
     permissions:
