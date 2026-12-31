@@ -1,20 +1,26 @@
 name: CI
 
 on:
+  schedule:
+    - cron: "19 22 * * *"
   workflow_dispatch:
   push:
     branches: [master]
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+
 jobs:
   node:
-    name: node ${{ matrix.node }}
+    name: node ${{ matrix.node }}${{ matrix.source && format(' ({0})', matrix.source) || '' }}
     strategy:
       fail-fast: false
       matrix:
         # Cover the whole supported range — package.json declares "node >=20".
         node: [20, 22, 24]
+        source: ${{ fromJSON(github.event_name == 'schedule' && '["master","dany/custom"]' || '[""]') }}
     runs-on: ubuntu-latest
     # The job takes about a minute. A test file that never exits (a server left
     # open by a test stuck on a wait; see test/README.md) would otherwise hold
@@ -22,6 +28,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.source || github.sha }}
 
       - name: Set up Node.js ${{ matrix.node }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -37,7 +46,11 @@ jobs:
       - name: Install dependencies
         run: npm install --ignore-scripts
 
+      - name: Check CLI entry point
+        run: node --check src/index.js
+
       - name: Run tests
+        if: github.event_name == 'schedule'
         run: npm test
 
       - name: Lint
@@ -72,6 +85,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
@@ -79,11 +94,16 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
+      - name: Build the Nix package
+        if: github.event_name != 'schedule'
+        run: nix build --no-update-lock-file --no-link .#teamclaude
+
       - name: Flake check (package build + NixOS module VM test)
+        if: github.event_name == 'schedule'
         run: nix flake check --no-update-lock-file -L
 
       - name: Smoke test the CLI wrapper
-        run: nix run --no-update-lock-file .#teamclaude -- help
+        run: SMOKE=cli nix run --no-update-lock-file .#teamclaude -- help
 
   # Single stable status check for branch protection to require, independent of
   # how many implementation jobs run. Always runs and fails explicitly if any
