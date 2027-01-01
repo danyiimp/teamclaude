@@ -377,7 +377,11 @@ export class RemoteAccountManager {
     const name = this.defaultTargets[provider];
     if (name == null) return null;
     // An API key serves either pool, so it answers to a Codex target as well.
-    const rows = this.accounts.flatMap((a, i) => a.name === name && canServeProvider(a, provider) ? [i] : []);
+    const rows = this.accounts.flatMap((a, i) => {
+      if (a.name !== name) return [];
+      const legacySharedKey = a.type === 'apikey' && !Object.hasOwn(a, 'providerBound');
+      return legacySharedKey || canServeProvider(a, provider) ? [i] : [];
+    });
     return rows.length > 1 ? this.currentIndexFor(provider) : rows[0] ?? null;
   }
 
